@@ -18,7 +18,7 @@ double start_u(const std::pair<double, double> pos) {
     double y = pos.second;
     const double x_0 = 5 + L / cnt_xy;
     const double y_0 = 5 + L / cnt_xy;
-    return - (y - y_0) * std::exp(-2 *((x - x_0) * (x - x_0) + (y - y_0) * (y - y_0)));
+    return - (y - y_0) * std::exp(-2 * ((x - x_0) * (x - x_0) + (y - y_0) * (y - y_0)));
     // return - (y - 5);
     // return x;
 }
@@ -28,7 +28,7 @@ double start_v(const std::pair<double, double> pos) {
     double y = pos.second;
     const double x_0 = 5 + L / cnt_xy;
     const double y_0 = 5 + L / cnt_xy;
-    return (x - x_0) * std::exp(-2 *((x - x_0) * (x - x_0) + (y - y_0) * (y - y_0)));
+    return (x - x_0) * std::exp(-2 * ((x - x_0) * (x - x_0) + (y - y_0) * (y - y_0)));
     return 0;
     // return y;
 }

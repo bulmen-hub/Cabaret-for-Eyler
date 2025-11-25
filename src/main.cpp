@@ -45,20 +45,23 @@ int main() {
         cabaret.computeIPhase();
         // if (a % 10 == 0)
             std::cout << "Phase I completed" << std::endl;
-        if (!isGridSymmetric(cabaret.getP(), 1e-4))
-            break;
+        // if (!isGridSymmetric(cabaret.getP(), SymmetryMode::CONSERVATIVE, 1e-4))
+        // if (!checkCells(cabaret.getP()))
+            // break;
 
         cabaret.computeIIPhase();
-        if (a % 10 == 0)
+        // if (a % 10 == 0)
             std::cout << "Phase II completed" << std::endl;
-        if (!isGridSymmetric(cabaret.getP(), 1e-4))
-            break;
+        // if (!isGridSymmetric(cabaret.getP(), SymmetryMode::CONSERVATIVE, 1e-4))
+        // if (!checkCells(cabaret.getP()))
+            // break;
 
         cabaret.computeIIIPhase();
         // if (a % 10 == 0)
             std::cout << "Phase III completed" << std::endl << std::endl;
-        if (!isGridSymmetric(cabaret.getP(), 1e-4))
-            break;
+        // if (!isGridSymmetric(cabaret.getP(), SymmetryMode::CONSERVATIVE, 1e-4))
+        // if (!checkCells(cabaret.getP()))
+            // break;
 
         cabaret.goToNextStep();
 

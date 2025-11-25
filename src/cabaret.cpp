@@ -1,68 +1,10 @@
 #include "../include/cabaret.h"
 #include <cmath>
 #include <algorithm>
+#include <cstddef>
+#include <cassert>
+#include "../include/debug.h"
 // #include <omp.h>
-
-bool isGridSymmetric1(const std::vector<Side<double>>& grid, double tolerance = 1e-10) {
-    size_t ny = grid.size();
-    if (ny == 0) return true;
-    
-    size_t nx = ny;
-    
-    for (size_t j = 0; j < ny; ++j) {
-        size_t j_sym = ny - 1 - j;  // Симметричный индекс по y
-        
-        for (size_t i = 0; i < nx; ++i) {
-            size_t i_sym = nx - 1 - i;  // Симметричный индекс по x
-            
-            const Cell<double>& cell = grid[j][i];
-            const Cell<double>& cell_sym = grid[j_sym][i_sym];
-            
-            // Проверяем симметричность значений в ячейках
-            // Для консервативных слоев конфигурация:
-            //     T
-            //   L C R
-            //     B
-            
-            // Центральное значение должно быть одинаковым
-            if (std::abs(cell.C()) - std::abs(cell_sym.C()) > tolerance) {
-                std::cout << "Center asymmetry at (" << i << "," << j << "): " 
-                          << cell.C() << " vs " << cell_sym.C() << std::endl;
-                return false;
-            }
-            
-            // Левое значение должно быть равно правому в симметричной ячейке
-            if (std::abs(cell.L_x()) - std::abs(cell_sym.R_x()) > tolerance) {
-                std::cout << "L-R asymmetry at (" << i << "," << j << "): " 
-                          << cell.L_x() << " vs " << cell_sym.R_x() << std::endl;
-                return false;
-            }
-            
-            // Правое значение должно быть равно левому в симметричной ячейке
-            if (std::abs(cell.R_x()) - std::abs(cell_sym.L_x()) > tolerance) {
-                std::cout << "R-L asymmetry at (" << i << "," << j << "): " 
-                          << cell.R_x() << " vs " << cell_sym.L_x() << std::endl;
-                return false;
-            }
-            
-            // Нижнее значение должно быть равно верхнему в симметричной ячейке
-            if (std::abs(cell.L_y()) - std::abs(cell_sym.R_y()) > tolerance) {
-                std::cout << "B-T asymmetry at (" << i << "," << j << "): " 
-                          << cell.L_y() << " vs " << cell_sym.R_y() << std::endl;
-                return false;
-            }
-            
-            // Верхнее значение должно быть равно нижнему в симметричной ячейке
-            if (std::abs(cell.R_y()) - std::abs(cell_sym.L_y()) > tolerance) {
-                std::cout << "T-B asymmetry at (" << i << "," << j << "): " 
-                          << cell.R_y() << " vs " << cell_sym.L_y() << std::endl;
-                return false;
-            }
-        }
-    }
-    
-    return true;
-}
 
 Cabaret::Cabaret(
     int L, 
@@ -174,7 +116,7 @@ void Cabaret::gaussSeidel(std::vector<Side<double>>& coeff, std::vector<Side<dou
 // Не учитывает граничные условия
 //
 void Cabaret::conjugateGradient(std::vector<Side<double>>& coeff, std::vector<Side<double>>& P, std::vector<Side<double>>& RHS) {
-    const double epsilon = 1e-8;
+    const double epsilon = 1e-10;
     const size_t max_iterations = 100000;
     
     // Вспомогательные векторы
@@ -235,7 +177,7 @@ void Cabaret::conjugateGradient(std::vector<Side<double>>& coeff, std::vector<Si
         
     } while (r_norm > epsilon * r_norm_initial && iteration < max_iterations);
     
-    std::cout << "CG iterations: " << iteration << std::endl;
+    // std::cout << "CG iterations: " << iteration << std::endl;
 }
 
 
@@ -262,13 +204,16 @@ void Cabaret::computeIPhase() {
             );
         }
     }
-    if(!isGridSymmetric1(layer_u_half, 1e-7)) {
+    if(!isGridSymmetric(layer_u_half, SymmetryMode::CONSERVATIVE, 1e-7)) {
         std::cout << "layer_u_half is not symmetric in computeIPhase()" << std::endl;
     }
-    if(!isGridSymmetric1(layer_v_half, 1e-7)) {
+    if(!isGridSymmetric(layer_v_half, SymmetryMode::CONSERVATIVE, 1e-7)) {
         std::cout << "layer_v_half is not symmetric in computeIPhase()" << std::endl;
     }
-
+    if(!checkCells(layer_u_half))
+        std::cout << "layer_u_half cells wrong in computeIPhase()" << std::endl;
+    if(!checkCells(layer_v_half))
+        std::cout << "layer_v_half cells wrong in computeIPhase()" << std::endl;
 
     /*
         Поиск давления
@@ -311,9 +256,6 @@ void Cabaret::computeIPhase() {
             RHS[i_y][i_x].C() = factor * (du + dv);
         }
     }
-    if(!isGridSymmetric1(RHS, 1e-7)) {
-        std::cout << "RHS is not symmetric in computeIPhase()" << std::endl;
-    }
     
     //
     // Поиск консервативного давления методом Гаусса-Зейделя
@@ -336,9 +278,11 @@ void Cabaret::computeIPhase() {
 
     // Поиск консервативных значений давления
     conjugateGradient(coeff, layer_p_cons, RHS);
-    if(!isGridSymmetric1(layer_p_cons, 1e-7)) {
+    if(!isGridSymmetric(layer_p_cons, SymmetryMode::CONSERVATIVE, 1e-9)) {
         std::cout << "layer_p_cons is not symmetric in computeIPhase()" << std::endl;
     }
+    if(!checkCells(layer_p_cons))
+        std::cout << "layer_p_cons cells wrong in computeIPhase()" << std::endl;
 
     //
     // Поиск потоковых значений давления
@@ -378,10 +322,10 @@ void Cabaret::computeIPhase() {
 
     // Универсальная функция для всех точек сетки
     auto set_pressure = [&](int i, int j) {
-        bool left_edge = (j == 0);
-        bool right_edge = (j == (int) cnt_xy - 1);
+        bool left_edge   = (j == 0);
+        bool right_edge  = (j == (int) cnt_xy - 1);
         bool bottom_edge = (i == 0);
-        bool top_edge = (i == (int) cnt_xy - 1);
+        bool top_edge    = (i == (int) cnt_xy - 1);
 
         // индексы соседей
         int im1 = (mode == border_mode::PERIODIC) ? (i - 1 + cnt_xy) % cnt_xy : i - 1;
@@ -392,9 +336,9 @@ void Cabaret::computeIPhase() {
         if (mode == border_mode::PERIODIC) {
             // Периодическая версия
             layer_p_stream[i][j].L_x() = avg4(im1, jm1, i, jm1, im1, j, i, j);
-            layer_p_stream[i][j].R_x() = avg4(im1, j, i, j, im1, jp1, i, jp1);
-            layer_p_stream[i][j].L_y() = avg4(i, jm1, ip1, jm1, i, j, ip1, j);
-            layer_p_stream[i][j].R_y() = avg4(i, j, ip1, j, i, jp1, ip1, jp1);
+            layer_p_stream[i][j].R_x() = avg4(im1, j, i, j, i, jp1, im1, jp1);
+            layer_p_stream[i][j].L_y() = avg4(i, jm1, ip1, jm1, ip1, j, i, j);
+            layer_p_stream[i][j].R_y() = avg4(i, j, ip1, j, ip1, jp1, i, jp1);
         } else {
             // Статическая версия
             layer_p_stream[i][j].L_x() = left_edge ?
@@ -422,9 +366,11 @@ void Cabaret::computeIPhase() {
             set_pressure(i, j);
         }
     }
-    if(!isGridSymmetric1(layer_p_stream, 1e-7)) {
+    if(!isGridSymmetric(layer_p_stream, SymmetryMode::FLUX, 1e-7)) {
         std::cout << "layer_p_stream is not symmetric in computeIPhase()" << std::endl;
     }
+    if(!checkCells(layer_u_half))
+        std::cout << "layer_p_stream cells wrong in computeIPhase()" << std::endl;
     
     
     /*
@@ -446,201 +392,254 @@ void Cabaret::computeIPhase() {
             ) / (h_xy * 2);
         }
     }
-    if(!isGridSymmetric1(layer_u_half, 1e-7)) {
-        std::cout << "layer_u_half is not symmetric in computeIPhase()" << std::endl;
+    if(!isGridSymmetric(layer_u_half, SymmetryMode::CONSERVATIVE, 1e-7)) {
+        std::cout << "layer_u_half is not symmetric in end of computeIPhase()" << std::endl;
     }
+    if(!checkCells(layer_u_half))
+        std::cout << "layer_u_half cells wrong in end of computeIPhase()" << std::endl;
+    if(!checkCells(layer_v_half))
+        std::cout << "layer_v_half cells wrong in end of computeIPhase()" << std::endl;
 }
 
 
 
 void Cabaret::computeIIPhase() {
+    for (size_t i = 0; i < cnt_xy; ++i)
+        for (size_t j = 0; j < cnt_xy; ++j) {
+            layer_u_next[i][j].L_x() = layer_u_current[i][j].C();
+            layer_u_next[i][j].R_x() = layer_u_current[i][j].C();
+            layer_u_next[i][j].L_y() = layer_u_current[i][j].C();
+            layer_u_next[i][j].R_y() = layer_u_current[i][j].C();
+
+            layer_v_next[i][j].L_x() = layer_v_current[i][j].C();
+            layer_v_next[i][j].R_x() = layer_v_current[i][j].C();
+            layer_v_next[i][j].L_y() = layer_v_current[i][j].C();
+            layer_v_next[i][j].R_y() = layer_v_current[i][j].C();
+        }
+
     /*
         Вычисление промежуточной потоковой скорости
     */
 
-    // Общие параметры
     const size_t n = cnt_xy - 1;
-    auto& u_cur = layer_u_current;
-    auto& v_cur = layer_v_current;
+    auto& u_cur  = layer_u_current;
+    auto& v_cur  = layer_v_current;
     auto& u_half = layer_u_half;
     auto& v_half = layer_v_half;
     auto& u_next = layer_u_next;
     auto& v_next = layer_v_next;
 
-    // Лямбда для обработки горизонтальных граней
-    auto process_x_face = [&](size_t i, size_t j, bool is_right) {
-        size_t left_idx  = is_right ? j     : j - 1;
-        size_t right_idx = is_right ? j + 1 : j;
-        
-        double uL = u_half[i][left_idx].C();
-        double uR = u_half[i][right_idx].C();
-        double vL = v_half[i][left_idx].C();
-        double vR = v_half[i][right_idx].C();
+    auto same_sign = [&](double a, double b) {
+        return (a > 0 && b > 0) || (a < 0 && b < 0);
+    };
 
-        if (is_right) {
-            if (uL > 0 && uR > 0) {
-                u_next[i][j].R_x() = 2*uL - u_cur[i][j].L_x();
-                v_next[i][j].R_x() = 2*vL - v_cur[i][j].L_x();
+    // Лямбды обработки граней
+    auto process_x_face = [&](size_t i, size_t j, bool right) {
+        size_t l = right ? j     : j - 1;
+        size_t r = right ? j + 1 : j;
+        double uL = u_half[i][l].C(), uR = u_half[i][r].C();
+        double vL = v_half[i][l].C(), vR = v_half[i][r].C();
+
+        auto& u = u_next[i][j];
+        auto& v = v_next[i][j];
+        auto& uc = u_cur[i];
+        auto& vc = v_cur[i];
+
+        double eps = 1e-9;
+
+        if (right) {
+            if (same_sign(uL, uR) && std::abs(uL) > eps && std::abs(uR) > eps) {
+                // одинаковые не малые знаки
+                if (uL > 0) {
+                    u.R_x() = 2*uL - uc[j].L_x();
+                    v.R_x() = 2*vL - vc[j].L_x();
+                } else {
+                    u.R_x() = 2*uR - uc[j+1].R_x();
+                    v.R_x() = 2*vR - vc[j+1].R_x();
+                }
+            } else {
+                u.R_x() = 0.5*(uL + uR);
+                v.R_x() = 0.5*(vL + vR);
             }
-            else if (uL < 0 && uR < 0) {
-                u_next[i][j].R_x() = 2*uR - u_cur[i][j+1].R_x();
-                v_next[i][j].R_x() = 2*vR - v_cur[i][j+1].R_x();
-            }
-            else if (uL < 0 && uR > 0) {
-                u_next[i][j].R_x() = 0;
-                v_next[i][j].R_x() = v_cur[i][j].L_x();
-            }
-            else {
-                u_next[i][j].R_x() = std::max(
-                    std::abs(2*uL - u_cur[i][j].L_x()),
-                    std::abs(2*uR - u_cur[i][j+1].R_x())
-                );
-                v_next[i][j].R_x() = std::max(
-                    std::abs(2*vL - v_cur[i][j].L_x()),
-                    std::abs(2*vR - v_cur[i][j+1].R_x())
-                );
-            }
+            // if (uL * uR > eps) { // одинаковый знак
+            //     if (uL > eps)  { u.R_x() = 2*uL - uc[j].L_x();   v.R_x() = 2*vL - vc[j].L_x(); }
+            //     else         { u.R_x() = 2*uR - uc[j+1].R_x(); v.R_x() = 2*vR - vc[j+1].R_x(); }
+            // // } else if (uL < -eps && uR > eps) { // assymetry here
+            // //                    u.R_x() = 0;                    v.R_x() = v_cur[i][j].L_x();
+            // // } else {
+            // //     u.R_x() = std::max(std::abs(2*uL - uc[j].L_x()), std::abs(2*uR - uc[j+1].R_x()));
+            // //     v.R_x() = std::max(std::abs(2*vL - vc[j].L_x()), std::abs(2*vR - vc[j+1].R_x()));
+            // // }
+            // } else {
+            //     u.R_x() = (uL + uR) * 0.5;
+            //     v.R_x() = (vL + vR) * 0.5;
+            // }
         } else {
-            if (uL > 0 && uR > 0) {
-                u_next[i][j].L_x() = 2*uL - u_cur[i][j-1].L_x();
-                v_next[i][j].L_x() = 2*vL - v_cur[i][j-1].L_x();
+            if (same_sign(uL, uR) && std::abs(uL) > eps && std::abs(uR) > eps) {
+                // одинаковые не малые знаки
+                if (uL > 0) {
+                    u.L_x() = 2*uL - uc[j-1].L_x();
+                    v.L_x() = 2*vL - vc[j-1].L_x();
+                } else {
+                    u.L_x() = 2*uR - uc[j].R_x();
+                    v.L_x() = 2*vR - vc[j].R_x();
+                }
+            } else {
+                u.L_x() = 0.5*(uL + uR);
+                v.L_x() = 0.5*(vL + vR);
             }
-            else if (uL < 0 && uR < 0) {
-                u_next[i][j].L_x() = 2*uR - u_cur[i][j].R_x();
-                v_next[i][j].L_x() = 2*vR - v_cur[i][j].R_x();
-            }
-            else if (uL < 0 && uR > 0) {
-                u_next[i][j].L_x() = 0;
-                v_next[i][j].L_x() = v_cur[i][j-1].L_x();
-            }
-            else {
-                u_next[i][j].L_x() = std::max(
-                    std::abs(2*uL - u_cur[i][j-1].L_x()),
-                    std::abs(2*uR - u_cur[i][j].R_x())
-                );
-                v_next[i][j].L_x() = std::max(
-                    std::abs(2*vL - v_cur[i][j-1].L_x()),
-                    std::abs(2*vR - v_cur[i][j].R_x())
-                );
-            }
+            // if (uL * uR > eps) { // одинаковый знак
+            //     if (uL > eps)  { u.L_x() = 2*uL - uc[j-1].L_x(); v.L_x() = 2*vL - vc[j-1].L_x(); }
+            //     else         { u.L_x() = 2*uR - uc[j].R_x();   v.L_x() = 2*vR - vc[j].R_x(); }
+            // // } else if (uL < -eps && uR > eps) { // assymetry here
+            // //                    u.L_x() = 0;                    v.L_x() = v_cur[i][j-1].L_x();
+            // // } else {
+            // //     u.L_x() = std::max(std::abs(2*uL - uc[j-1].L_x()), std::abs(2*uR - uc[j].R_x()));
+            // //     v.L_x() = std::max(std::abs(2*vL - vc[j-1].L_x()), std::abs(2*vR - vc[j].R_x()));
+            // // }
+            // } else {
+            //     u.L_x() = (uL + uR) * 0.5;
+            //     v.L_x() = (vL + vR) * 0.5;
+            // }
         }
     };
 
-    // Лямбда для обработки вертикальных граней
-    auto process_y_face = [&](size_t i, size_t j, bool is_top) {
-        size_t bottom_idx = is_top ? i     : i - 1;
-        size_t top_idx    = is_top ? i + 1 : i;
-        
-        double uB = u_half[bottom_idx][j].C();
-        double uT = u_half[top_idx][j].C();
-        double vB = v_half[bottom_idx][j].C();
-        double vT = v_half[top_idx][j].C();
+    auto process_y_face = [&](size_t i, size_t j, bool top) {
+        size_t b = top ? i     : i - 1;
+        size_t t = top ? i + 1 : i;
+        double uB = u_half[b][j].C(), uT = u_half[t][j].C();
+        double vB = v_half[b][j].C(), vT = v_half[t][j].C();
 
-        if (is_top) {
-            if (vB > 0 && vT > 0) {
-                u_next[i][j].R_y() = 2*uB - u_cur[i][j].L_y();
-                v_next[i][j].R_y() = 2*vB - v_cur[i][j].L_y();
+        auto& u = u_next[i][j];
+        auto& v = v_next[i][j];
+        auto& uc = u_cur;
+        auto& vc = v_cur;
+
+        double eps = 1e-9;
+
+        if (top) {
+            if (same_sign(vB, vT) && std::abs(vB) > eps && std::abs(vT) > eps) {
+                // одинаковые не малые знаки
+                if (vB > 0) {
+                    u.R_y() = 2*uB - uc[i][j].L_y();
+                    v.R_y() = 2*vB - vc[i][j].L_y();
+                } else {
+                    u.R_y() = 2*uT - uc[i+1][j].R_y();
+                    v.R_y() = 2*vT - vc[i+1][j].R_y();
+                }
+            } else {
+                u.R_y() = 0.5*(uT + uB);
+                v.R_y() = 0.5*(vT + vB);
             }
-            else if (vB < 0 && vT < 0) {
-                u_next[i][j].R_y() = 2*uT - u_cur[i+1][j].R_y();
-                v_next[i][j].R_y() = 2*vT - v_cur[i+1][j].R_y();
-            }
-            else if (vB < 0 && vT > 0) {
-                u_next[i][j].R_y() = u_cur[i][j].L_y();
-                v_next[i][j].R_y() = 0;
-            }
-            else {
-                u_next[i][j].R_y() = std::max(
-                    std::abs(2*uB - u_cur[i][j].L_y()),
-                    std::abs(2*uT - u_cur[i+1][j].R_y())
-                );
-                v_next[i][j].R_y() = std::max(
-                    std::abs(2*vB - v_cur[i][j].L_y()),
-                    std::abs(2*vT - v_cur[i+1][j].R_y())
-                );
-            }
+            // if (vB * vT > eps) {
+            //     // оставить
+            //     if (vB > eps)  { u.R_y() = 2*uB - uc[i][j].L_y();     v.R_y() = 2*vB - vc[i][j].L_y(); }
+            //     else           { u.R_y() = 2*uT - uc[i+1][j].R_y();   v.R_y() = 2*vT - vc[i+1][j].R_y(); }
+            // // } else if (vB < -eps && vT > eps) { // assymetry here
+            // //                    u.R_y() = u_cur[i][j].L_y();         v.R_y() = 0;
+
+            // // } else {
+            // //     u.R_y() = std::max(std::abs(2*uB - uc[i][j].L_y()), std::abs(2*uT - uc[i+1][j].R_y()));
+            // //     v.R_y() = std::max(std::abs(2*vB - vc[i][j].L_y()), std::abs(2*vT - vc[i+1][j].R_y()));
+            // // }
+            // // else if vb*vt < -eps
+            // // ...
+            // } else {
+            //     u.R_y() = (uT + uB) * 0.5;
+            //     v.R_y() = (vT + vB) * 0.5;
+            // }
+
+            // что то по модулю меньше eps
+            // else
+            // ...
+
         } else {
-            if (vB > 0 && vT > 0) {
-                u_next[i][j].L_y() = 2*uB - u_cur[i-1][j].L_y();
-                v_next[i][j].L_y() = 2*vB - v_cur[i-1][j].L_y();
+            if (same_sign(vB, vT) && std::abs(vB) > eps && std::abs(vT) > eps) {
+                // одинаковые не малые знаки
+                if (vB > 0) {
+                    u.L_y() = 2*uB - uc[i-1][j].L_y();
+                    v.L_y() = 2*vB - vc[i-1][j].L_y();
+                } else {
+                    u.L_y() = 2*uT - uc[i][j].R_y();
+                    v.L_y() = 2*vT - vc[i][j].R_y();
+                }
+            } else {
+                u.L_y() = 0.5*(uT + uB);
+                v.L_y() = 0.5*(vT + vB);
             }
-            else if (vB < 0 && vT < 0) {
-                u_next[i][j].L_y() = 2*uT - u_cur[i][j].R_y();
-                v_next[i][j].L_y() = 2*vT - v_cur[i][j].R_y();
-            }
-            else if (vB < 0 && vT > 0) {
-                u_next[i][j].L_y() = u_cur[i-1][j].L_y();
-                v_next[i][j].L_y() = 0;
-            }
-            else {
-                u_next[i][j].L_y() = std::max(
-                    std::abs(2*uB - u_cur[i-1][j].L_y()),
-                    std::abs(2*uT - u_cur[i][j].R_y())
-                );
-                v_next[i][j].L_y() = std::max(
-                    std::abs(2*vB - v_cur[i-1][j].L_y()),
-                    std::abs(2*vT - v_cur[i][j].R_y())
-                );
-            }
+            // if (vB * vT > eps) {
+            //     if (vB > eps)  { u.L_y() = 2*uB - uc[i-1][j].L_y();   v.L_y() = 2*vB - vc[i-1][j].L_y(); }
+            //     else           { u.L_y() = 2*uT - uc[i][j].R_y();     v.L_y() = 2*vT - vc[i][j].R_y(); }
+            // // } else if (vB < -eps && vT > eps) { // assymetry here
+            // //                    u.L_y() = u_cur[i-1][j].R_y();       v.L_y() = 0;
+            // // } else if (vB > eps && vT < -eps) { // assymetry here
+            // //                    u.L_y() = u_cur[i][j].L_y();         v.L_y() = 0;
+            // // } else {
+            // //     u.L_y() = std::max(std::abs(2*uB - uc[i-1][j].L_y()), std::abs(2*uT - uc[i][j].R_y()));
+            // //     v.L_y() = std::max(std::abs(2*vB - vc[i-1][j].L_y()), std::abs(2*vT - vc[i][j].R_y()));
+            // // }
+            // } else {
+            //     u.L_y() = (uT + uB) * 0.5;
+            //     v.L_y() = (vT + vB) * 0.5;
+            // }
         }
     };
 
-    // Установка граничных условий
-    auto set_boundary_conditions = [&]() {
-        // Угловые точки
-        for (auto i : {(size_t) 0, n}) for (auto j : {(size_t) 0, n}) {
-            u_next[i][j].L_x() = border_func_u(grid_xy[i][j].L_x()); 
-            u_next[i][j].L_y() = border_func_u(grid_xy[i][j].L_y());
-            u_next[i][j].R_x() = border_func_u(grid_xy[i][j].R_x()); 
-            u_next[i][j].R_y() = border_func_u(grid_xy[i][j].R_y());
-            v_next[i][j].L_x() = border_func_v(grid_xy[i][j].L_x()); 
-            v_next[i][j].L_y() = border_func_v(grid_xy[i][j].L_y());
-            v_next[i][j].R_x() = border_func_v(grid_xy[i][j].R_x()); 
-            v_next[i][j].R_y() = border_func_v(grid_xy[i][j].R_y());
-        }
-
-        // Краевые точки (без углов)
-        for (size_t i = 1; i < n; i++) {
-            // Левая граница
-            u_next[i][0].L_x() = border_func_u(grid_xy[i][0].L_x());
-            v_next[i][0].L_x() = border_func_v(grid_xy[i][0].L_x());  
-            // Правая граница
-            u_next[i][n].R_x() = border_func_u(grid_xy[i][n].R_x());
-            v_next[i][n].R_x() = border_func_v(grid_xy[i][n].R_x());  
-            // Нижняя граница
-            u_next[0][i].L_y() = border_func_u(grid_xy[0][i].L_y());
-            v_next[0][i].L_y() = border_func_v(grid_xy[0][i].L_x());  
-            // Верхняя граница
-            u_next[n][i].R_y() = border_func_u(grid_xy[n][i].R_x());
-            v_next[n][i].R_y() = border_func_v(grid_xy[n][i].R_x());  
-        }
-    };
-
-    // Основной цикл обработки
-    set_boundary_conditions();
-
-    // Обработка всех граней
+    // Основной цикл с обработкой границ
     // #pragma omp parallel for collapse(2)
     for (size_t i = 0; i <= n; i++) {
+        size_t i_src = (i == 0) ? n - 1 : (i == n ? 1 : i);
+
         for (size_t j = 0; j <= n; j++) {
-            // Пропуск угловых точек и граней (уже обработаны)
-            if ((i == 0 || i == n) && (j == 0 || j == n)) continue;
-            
-            // Горизонтальные грани
-            if (j > 0) process_x_face(i, j, false);  // L_x
-            if (j < n) process_x_face(i, j, true);   // R_x
-            
-            // Вертикальные грани
-            if (i > 0) process_y_face(i, j, false);  // L_y
-            if (i < n) process_y_face(i, j, true);   // R_y
+            size_t j_src = (j == 0) ? n - 1 : (j == n ? 1 : j);
+
+            // Граничные условия
+            if (i == 0 || i == n || j == 0 || j == n) {
+                u_next[i][j].L_x() = u_next[i_src][j].R_x();
+                u_next[i][j].R_x() = u_next[i_src][j].L_x();
+                u_next[i][j].L_y() = u_next[i][j_src].R_y();
+                u_next[i][j].R_y() = u_next[i][j_src].L_y();
+
+                v_next[i][j].L_x() = v_next[i_src][j].R_x();
+                v_next[i][j].R_x() = v_next[i_src][j].L_x();
+                v_next[i][j].L_y() = v_next[i][j_src].R_y();
+                v_next[i][j].R_y() = v_next[i][j_src].L_y();
+                continue;
+            }
+
+            // Основная обработка граней
+            if (j > 0) process_x_face(i, j, false);
+            if (j < n) process_x_face(i, j, true);
+            if (i > 0) process_y_face(i, j, false);
+            if (i < n) process_y_face(i, j, true);
         }
     }
-    if(!isGridSymmetric1(layer_u_next, 1e-7)) {
-        std::cout << "layer_u_next is not symmetric in computeIIPhase() at the beginning" << std::endl;
+    // for (size_t i = 0; i < cnt_xy; ++i) {
+    //     for (size_t j = 0; j + 1 < cnt_xy; ++j) {
+    //         double avg_ux = 0.5 * (layer_u_next[i][j].R_x() + layer_u_next[i][j+1].L_x());
+    //         double avg_vx = 0.5 * (layer_v_next[i][j].R_x() + layer_v_next[i][j+1].L_x());
+    //         layer_u_next[i][j].R_x() = layer_u_next[i][j+1].L_x() = avg_ux;
+    //         layer_v_next[i][j].R_x() = layer_v_next[i][j+1].L_x() = avg_vx;
+    //     }
+    // }
+    // for (size_t i = 0; i + 1 < cnt_xy; ++i) {
+    //     for (size_t j = 0; j < cnt_xy; ++j) {
+    //         double avg_uy = 0.5 * (layer_u_next[i][j].R_y() + layer_u_next[i+1][j].L_y());
+    //         double avg_vy = 0.5 * (layer_v_next[i][j].R_y() + layer_v_next[i+1][j].L_y());
+    //         layer_u_next[i][j].R_y() = layer_u_next[i+1][j].L_y() = avg_uy;
+    //         layer_v_next[i][j].R_y() = layer_v_next[i+1][j].L_y() = avg_vy;
+    //     }
+    // }
+    if(!isGridSymmetric(layer_u_next, SymmetryMode::CONSERVATIVE, 1e-7)) {
+        std::cout << "layer_u_next is not symmetric at the beginning computeIIPhase()" << std::endl;
     }
-    if(!isGridSymmetric1(layer_v_next, 1e-7)) {
-        std::cout << "layer_v_next is not symmetric in computeIIPhase() at the beginning" << std::endl;
+    if(!isGridSymmetric(layer_v_next, SymmetryMode::CONSERVATIVE, 1e-7)) {
+        std::cout << "layer_v_next is not symmetric at the beginning computeIIPhase()" << std::endl;
     }
+    if(!checkCells(layer_u_next))
+        std::cout << "layer_u_next cells wrong at the beginning of computeIIPhase()" << std::endl;
+    if(!checkCells(layer_v_next))
+        std::cout << "layer_v_next cells wrong at the beginning of computeIIPhase()" << std::endl;
     
     /*
         Корректировка потоковых значений
@@ -670,8 +669,8 @@ void Cabaret::computeIIPhase() {
                 // Вычисление min/max значений
                 auto& u_cur_cell = layer_u_current[i_y][i_x];
                 auto& v_cur_cell = layer_v_current[i_y][i_x];
-                double u_center = layer_u_half[i_y][i_x].C();
-                double v_center = layer_v_half[i_y][i_x].C();
+                double u_center  = layer_u_half[i_y][i_x].C();
+                double v_center  = layer_v_half[i_y][i_x].C();
                 
                 double u_max = std::max({u_cur_cell.L_x(), u_cur_cell.R_x(), u_center,
                                         u_cur_cell.L_y(), u_cur_cell.R_y()}) + h_t * Q_UC;
@@ -705,12 +704,16 @@ void Cabaret::computeIIPhase() {
             correct_direction(false); // Y-direction
         }
     }
-    if(!isGridSymmetric1(layer_u_next, 1e-7)) {
-        std::cout << "layer_u_next is not symmetric in computeIIPhase() after correction" << std::endl;
+    if(!isGridSymmetric(layer_u_next, SymmetryMode::CONSERVATIVE, 1e-7)) {
+        std::cout << "layer_u_next is not symmetric after correction in computeIIPhase()" << std::endl;
     }
-    if(!isGridSymmetric1(layer_v_next, 1e-7)) {
-        std::cout << "layer_v_next is not symmetric in computeIIPhase() after correction" << std::endl;
+    if(!isGridSymmetric(layer_v_next, SymmetryMode::CONSERVATIVE, 1e-7)) {
+        std::cout << "layer_v_next is not symmetric after correction in computeIIPhase()" << std::endl;
     }
+    if(!checkCells(layer_u_next))
+        std::cout << "layer_u_next cells wrong after correction in computeIIPhase()" << std::endl;
+    if(!checkCells(layer_v_next))
+        std::cout << "layer_v_next cells wrong after correction in computeIIPhase()" << std::endl;
 
     /*
         Дивергенизация
@@ -727,9 +730,6 @@ void Cabaret::computeIIPhase() {
                 (layer_v_next[i_y][i_x].R_y() - layer_v_next[i_y][i_x].L_y()) / (2 * h_xy)
             );
         }
-    }
-    if(!isGridSymmetric1(RHS, 1e-7)) {
-        std::cout << "RHS is not symmetric in computeIIPhase()" << std::endl;
     }
     
     const double h_inv = 1.0 / (2.0 * h_xy);
@@ -769,9 +769,11 @@ void Cabaret::computeIIPhase() {
 
     // Поиск консервативных значений давления
     conjugateGradient(coeff, layer_p_cons, RHS);
-    if(!isGridSymmetric1(layer_p_cons, 1e-7)) {
+    if(!isGridSymmetric(layer_p_cons, SymmetryMode::CONSERVATIVE, 1e-7)) {
         std::cout << "layer_p_cons is not symmetric in computeIIPhase()" << std::endl;
     }
+    if(!checkCells(layer_p_cons))
+        std::cout << "layer_p_cons cells wrong in computeIIPhase()" << std::endl;
 
 
     //
@@ -814,12 +816,16 @@ void Cabaret::computeIIPhase() {
             correct_velocity(layer_v_next, i_y, i_x);
         }
     }
-    if(!isGridSymmetric1(layer_u_next, 1e-7)) {
-        std::cout << "layer-U-next is not symmetric in computeIIPhase() at the end" << std::endl;
+    if(!isGridSymmetric(layer_u_next, SymmetryMode::CONSERVATIVE, 1e-7)) {
+        std::cout << "layer_u_next is not symmetric at the end of computeIIPhase()" << std::endl;
     }
-    if(!isGridSymmetric1(layer_v_next, 1e-7)) {
-        std::cout << "layer_v_next is not symmetric in computeIIPhase() at the end" << std::endl;
+    if(!isGridSymmetric(layer_v_next, SymmetryMode::CONSERVATIVE, 1e-7)) {
+        std::cout << "layer_v_next is not symmetric at the end of computeIIPhase()" << std::endl;
     }
+    if(!checkCells(layer_u_next))
+        std::cout << "layer_u_next cells wrong at the end of computeIIPhase()" << std::endl;
+    if(!checkCells(layer_v_next))
+        std::cout << "layer_v_next cells wrong at the end of computeIIPhase()" << std::endl;
 }
 
 
@@ -852,6 +858,13 @@ void Cabaret::computeIIIPhase () {
             ) / h_xy);
         }
     }
+    if(!isGridSymmetric(layer_u_next, SymmetryMode::CONSERVATIVE, 1e-7)) {
+        std::cout << "layer_u_next is not symmetric in computeIIIPhase() at the beginning" << std::endl;
+    }
+    if(!checkCells(layer_u_half))
+        std::cout << "layer_u_half cells wrong in computeIIIPhase()" << std::endl;
+    if(!checkCells(layer_v_half))
+        std::cout << "layer_v_half cells wrong in computeIIIPhase()" << std::endl;
 
 
     /*
@@ -917,6 +930,8 @@ void Cabaret::computeIIIPhase () {
 
     // Поиск консервативных значений давления
     conjugateGradient(coeff, layer_p_cons, RHS);
+    if(!checkCells(layer_p_cons))
+        std::cout << "layer_p_cons cells wrong in computeIIIPhase()" << std::endl;
 
     //
     // Поиск потоковых значений давления
@@ -970,9 +985,9 @@ void Cabaret::computeIIIPhase () {
         if (mode == border_mode::PERIODIC) {
             // Периодическая версия
             layer_p_stream[i][j].L_x() = avg4(im1, jm1, i, jm1, im1, j, i, j);
-            layer_p_stream[i][j].R_x() = avg4(im1, j, i, j, im1, jp1, i, jp1);
-            layer_p_stream[i][j].L_y() = avg4(i, jm1, ip1, jm1, i, j, ip1, j);
-            layer_p_stream[i][j].R_y() = avg4(i, j, ip1, j, i, jp1, ip1, jp1);
+            layer_p_stream[i][j].R_x() = avg4(im1, j, i, j, i, jp1, im1, jp1);
+            layer_p_stream[i][j].L_y() = avg4(i, jm1, ip1, jm1, ip1, j, i, j);
+            layer_p_stream[i][j].R_y() = avg4(i, j, ip1, j, ip1, jp1, i, jp1);
         } else {
             // Статическая версия
             layer_p_stream[i][j].L_x() = left_edge ?
@@ -1000,6 +1015,8 @@ void Cabaret::computeIIIPhase () {
             set_pressure(i, j);
         }
     }
+    if(!checkCells(layer_u_half))
+        std::cout << "layer_p_stream cells wrong in computeIPhase()" << std::endl;
     
     /*
         Вычисление конечных консервативных значений на половинчатом временном слое
@@ -1020,6 +1037,12 @@ void Cabaret::computeIIIPhase () {
             ) / (h_xy * 2);
         }
     }
+    // reconcile_faces(layer_u_next, true, true);
+    // reconcile_faces(layer_v_next, true, true);
+    if(!checkCells(layer_u_half))
+        std::cout << "layer_u_half cells wrong in end of computeIIIPhase()" << std::endl;
+    if(!checkCells(layer_v_half))
+        std::cout << "layer_v_half cells wrong in end of computeIIIPhase()" << std::endl;
 }
 
 
@@ -1144,4 +1167,41 @@ double Cabaret::dotProduct(const std::vector<Side<double>>& a, const std::vector
 
 double Cabaret::norm(const std::vector<Side<double>>& a) {
     return std::sqrt(dotProduct(a, a));
+}
+
+template<typename Layer>
+void Cabaret::reconcile_faces(Layer& layer, bool periodic_x /*= false*/, bool periodic_y /*= false*/)
+{
+    // --- vertical faces (x direction) ---
+    // для каждой строки i: копируем R_x(i,j) -> L_x(i, j+1)
+    for (size_t i = 0; i < cnt_xy; ++i)
+        for (size_t j = 0; j < cnt_xy; ++j)
+        {
+            size_t j_to = j + 1;
+            if (j_to >= cnt_xy)
+            {
+                if (!periodic_x) break;         // за пределами сетки, и периодичность отключена -> ничего не делаем
+                j_to = 0;                       // периодическая обёртка
+            }
+            auto val = layer[i][j].R_x();
+            layer[i][j_to].L_x() = val;
+        }
+
+    // --- horizontal faces (y direction) ---
+    // для каждого столбца j: копируем R_y(i,j) -> L_y(i+1, j)
+    for (size_t i = 0; i < cnt_xy; ++i)
+    {
+        size_t i_to = i + 1;
+        if (i_to >= cnt_xy)
+        {
+            if (!periodic_y) break;             // за пределами, и периодичности нет -> останавливаемся
+            i_to = 0;                            // периодическая обёртка
+        }
+
+        for (size_t j = 0; j < cnt_xy; ++j)
+        {
+            auto val = layer[i][j].R_y();
+            layer[i_to][j].L_y() = val;
+        }
+    }
 }

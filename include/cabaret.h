@@ -50,6 +50,9 @@ private:
     double norm(const std::vector<Side<double>>& a);
     // Обнуление слоя
     void zeroize(std::vector<Side<double>>& data);
+    // Копирование значений между ячейками
+    template<typename Layer>
+    void reconcile_faces(Layer& layer, bool periodic_x = false, bool periodic_y = false);
     
     // Граничные функции по u, v и p
     double border_func_u (const std::pair<double, double>);
