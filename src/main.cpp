@@ -1,15 +1,26 @@
 #include "../include/main.h"
-#include <chrono> 
+#include <chrono>
 #include <iomanip>
 
 int main() {
-    auto start_time = std::chrono::high_resolution_clock::now();
+    using clock = std::chrono::high_resolution_clock;
+    auto start_time = clock::now();
 
-    std::vector<Side<std::pair<double, double>>> grid_xy = setGrid(L, cnt_xy);
-    std::cout << "Grid set" << std::endl;
+    // --- Инициализация схемы CABARET ---
+    Cabaret cabaret(
+        X_MIN, X_MAX,
+        Y_MIN, Y_MAX,
+        NX, NY,
+        start_u,
+        start_v,
+        RHO_0,
+        border_mode::PERIODIC, // left
+        border_mode::PERIODIC, // right
+        border_mode::PERIODIC, // bottom
+        border_mode::PERIODIC // top
+    );
 
-    Cabaret cabaret(L, cnt_xy, grid_xy, start_u, start_v, rho_0, PERIODIC);
-    std::cout << "Cabaret initialized " << std::endl; 
+    std::cout << "Cabaret initialized" << std::endl;
 
     // Версия для ASCII
     // std::ofstream file_output("data.dat");
@@ -23,69 +34,45 @@ int main() {
 
     // Версия для бинарных данных
     std::string file = "data.plt";
-    
     tecplotInitFile(file);
-    
-    tecplotWriteZone(0.0,
-                    cabaret.getU(), 
-                    cabaret.getV(), 
-                    cabaret.getP(), 
-                    grid_xy);
 
-    double t = 0;
-    int a = 0;
-        
-    while (t <= T) {
+    double t = 0.0;
+    int step = 0;
+
+    // Начальный слой
+    tecplotWriteZone(t, cabaret);
+
+    while (t < T) {
         cabaret.computeTau();
-        double h_t = cabaret.getH_t();
+        double h_t = cabaret.getTau();
         t += h_t;
-        // if (a % 10 == 0)
-            std::cout << "Current t = " << t << std::endl;
+        ++step;
 
+        std::cout << "Step " << step << ", t = " << t << std::endl;
+
+        // === Фаза I ===
         cabaret.computeIPhase();
-        // if (a % 10 == 0)
-            std::cout << "Phase I completed" << std::endl;
-        // if (!isGridSymmetric(cabaret.getP(), SymmetryMode::CONSERVATIVE, 1e-4))
-        // if (!checkCells(cabaret.getP()))
-            // break;
-
+        // === Фаза II ===
         cabaret.computeIIPhase();
-        // if (a % 10 == 0)
-            std::cout << "Phase II completed" << std::endl;
-        // if (!isGridSymmetric(cabaret.getP(), SymmetryMode::CONSERVATIVE, 1e-4))
-        // if (!checkCells(cabaret.getP()))
-            // break;
-
+        // === Фаза III ===
         cabaret.computeIIIPhase();
-        // if (a % 10 == 0)
-            std::cout << "Phase III completed" << std::endl << std::endl;
-        // if (!isGridSymmetric(cabaret.getP(), SymmetryMode::CONSERVATIVE, 1e-4))
-        // if (!checkCells(cabaret.getP()))
-            // break;
 
+        // Переход к следующему шагу: сдвиг слоёв и потоков
         cabaret.goToNextStep();
 
-        // writeTimeLayerToTecplot(file_output, t,
-        //                         cabaret.getU(),
-        //                         cabaret.getV(),
-        //                         cabaret.getP(),
-        //                         grid_xy);
-        tecplotWriteZone(t,
-                        cabaret.getU(),
-                        cabaret.getV(),
-                        cabaret.getP(),
-                        grid_xy);
-        
-        a++;
+        // Запись в файл
+        tecplotWriteZone(t, cabaret);
     }
 
     tecplotCloseFile();
-    // file_output.close();
 
-    auto end_time = std::chrono::high_resolution_clock::now();
-    auto duration = std::chrono::duration_cast<std::chrono::duration<double>>(end_time - start_time);
+    auto end_time = clock::now();
+    auto duration =
+        std::chrono::duration_cast<std::chrono::duration<double>>(end_time - start_time);
 
-    std::cout << "Program finished" << std::endl << std::endl;
-    std::cout << "Execution time: " << std::fixed << std::setprecision(2) 
-              << duration.count() << " seconds" << std::endl;
+    std::cout << "Program finished\n";
+    std::cout << "Execution time: " << std::fixed << std::setprecision(2)
+              << duration.count() << " seconds\n";
+
+    return 0;
 }

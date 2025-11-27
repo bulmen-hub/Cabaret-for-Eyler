@@ -3,1205 +3,1215 @@
 #include <algorithm>
 #include <cstddef>
 #include <cassert>
-#include "../include/debug.h"
-// #include <omp.h>
+
+const double CABARET_CFL = 0.5;
+
+// =======================
+//   ВСПОМОГАТЕЛЬНЫЕ ФУНКЦИИ ДЛЯ CG (ВНУТРЕННИЕ, НЕ В ХЕДЕРЕ)
+// =======================
+
+namespace
+{
+    // Умножение матрицы A (в виде 5-точечного шаблона) на вектор P: Ap = A * P
+    void matrixVectorProduct(
+        const Cabaret::StencilVar& A,
+        const Cabaret::ScalarVar&  P,
+        Cabaret::ScalarVar&        Ap,
+        std::size_t nx, std::size_t ny)
+    {
+        const auto &Adata  = A.data();
+        const auto &Pdata  = P.data();
+        auto       &Apdata = Ap.data();
+
+        for (std::size_t j = 0; j < ny; ++j) {
+            for (std::size_t i = 0; i < nx; ++i) {
+                const Stencil5& st = Adata(j, i);
+
+                // индексы соседей с "зажатыми" границами
+                std::size_t iL = (i == 0)      ? 0      : i - 1;
+                std::size_t iR = (i == nx - 1) ? nx - 1 : i + 1;
+                std::size_t jB = (j == 0)      ? 0      : j - 1;
+                std::size_t jT = (j == ny - 1) ? ny - 1 : j + 1;
+
+                double pC = Pdata(j, i);
+                double pL = Pdata(j, iL);
+                double pR = Pdata(j, iR);
+                double pB = Pdata(jB, i);
+                double pT = Pdata(jT, i);
+
+                Apdata(j, i) =
+                    st.C * pC +
+                    st.L * pL +
+                    st.R * pR +
+                    st.B * pB +
+                    st.T * pT;
+            }
+        }
+    }
+
+    // Скалярное произведение двух полей
+    double dotProduct(
+        const Cabaret::ScalarVar& a,
+        const Cabaret::ScalarVar& b,
+        std::size_t nx, std::size_t ny)
+    {
+        const auto &adata = a.data();
+        const auto &bdata = b.data();
+
+        double sum = 0.0;
+        for (std::size_t j = 0; j < ny; ++j)
+            for (std::size_t i = 0; i < nx; ++i)
+                sum += adata(j, i) * bdata(j, i);
+        return sum;
+    }
+
+    // Норма
+    double norm(
+        const Cabaret::ScalarVar& a,
+        std::size_t nx, std::size_t ny)
+    {
+        return std::sqrt(dotProduct(a, a, nx, ny));
+    }
+
+    // Метод сопряжённых градиентов: решает A * P = RHS
+    void conjugateGradient(
+        const Cabaret::StencilVar& A,
+        Cabaret::ScalarVar&        P,
+        const Cabaret::ScalarVar&  RHS,
+        std::size_t nx, std::size_t ny,
+        double eps = 1e-10,
+        std::size_t max_iterations = 100000)
+    {
+        Cabaret::ScalarVar r("r",   Location2D::CellCenter, ny, nx);
+        Cabaret::ScalarVar p("p",   Location2D::CellCenter, ny, nx);
+        Cabaret::ScalarVar Ap("Ap", Location2D::CellCenter, ny, nx);
+
+        auto &rdata  = r.data();
+        auto &pdata  = p.data();
+        auto &Apdata = Ap.data();
+        auto &Pdata  = P.data();
+        const auto &Rdata = RHS.data();
+
+        // r0 = RHS - A*P0
+        matrixVectorProduct(A, P, Ap, nx, ny);
+        for (std::size_t j = 0; j < ny; ++j) {
+            for (std::size_t i = 0; i < nx; ++i) {
+                double ri = Rdata(j, i) - Apdata(j, i);
+                rdata(j, i) = ri;
+                pdata(j, i) = ri;
+            }
+        }
+
+        double r_norm = norm(r, nx, ny);
+        if (r_norm < eps)
+            return;
+
+        double r_norm_initial = r_norm;
+        std::size_t iteration = 0;
+
+        do {
+            // Ap = A * p
+            matrixVectorProduct(A, p, Ap, nx, ny);
+
+            double pAp = dotProduct(p, Ap, nx, ny);
+            if (std::abs(pAp) < 1e-15)
+                break; // защита от деления на 0
+
+            double rr    = dotProduct(r, r, nx, ny);
+            double alpha = rr / pAp;
+
+            // P = P + alpha * p
+            // r = r - alpha * Ap
+            for (std::size_t j = 0; j < ny; ++j) {
+                for (std::size_t i = 0; i < nx; ++i) {
+                    Pdata(j, i)  += alpha * pdata(j, i);
+                    rdata(j, i)  -= alpha * Apdata(j, i);
+                }
+            }
+
+            double r_norm_new = norm(r, nx, ny);
+            if (r_norm_new < eps * r_norm_initial)
+                break;
+
+            double beta = (r_norm_new * r_norm_new) / (r_norm * r_norm);
+
+            // p = r + beta * p
+            for (std::size_t j = 0; j < ny; ++j) {
+                for (std::size_t i = 0; i < nx; ++i) {
+                    pdata(j, i) = rdata(j, i) + beta * pdata(j, i);
+                }
+            }
+
+            r_norm = r_norm_new;
+            ++iteration;
+
+        } while (iteration < max_iterations);
+    }
+} // namespace
+
+// =======================
+//   КОНСТРУКТОР
+// =======================
 
 Cabaret::Cabaret(
-    int L, 
-    size_t sz_xy,
-    std::vector<Side<std::pair<double, double>>>& xy_grid,
-    double (*start_u)(const std::pair<double, double>),
-    double (*start_v)(const std::pair<double, double>),
-    double rho_0,
-    border_mode md) :
-
-    cnt_xy(sz_xy),
-    h_xy(static_cast<double>(L) / sz_xy),
-    rho(rho_0),
-    grid_xy(xy_grid),
-    layer_u_current(cnt_xy, Side<double>(cnt_xy)),  
-    layer_u_half(cnt_xy, Side<double>(cnt_xy)),
-    layer_u_next(cnt_xy, Side<double>(cnt_xy)),
-    layer_v_current(cnt_xy, Side<double>(cnt_xy)),
-    layer_v_half(cnt_xy, Side<double>(cnt_xy)),
-    layer_v_next(cnt_xy, Side<double>(cnt_xy)),
-    layer_p_cons(cnt_xy, Side<double>(cnt_xy)),
-    layer_p_stream(cnt_xy, Side<double>(cnt_xy)),
-    mode(md)
+    double ax, double bx,
+    double cy, double dy,
+    std::size_t nx_cells,
+    std::size_t ny_cells,
+    double (*start_u)(const std::pair<double,double>&),
+    double (*start_v)(const std::pair<double,double>&),
+    double rho0,
+    border_mode left_mode,
+    border_mode right_mode,
+    border_mode bottom_mode,
+    border_mode top_mode
+)
+    : ax_(ax)
+    , bx_(bx)
+    , cy_(cy)
+    , dy_(dy)
+    , nx_cells_(nx_cells)
+    , ny_cells_(ny_cells)
+    , hx_((bx - ax) / static_cast<double>(nx_cells))
+    , hy_((dy - cy) / static_cast<double>(ny_cells))
+    , tau_(0.0)
+    , rho0_(rho0)
+    , left_mode_(left_mode)
+    , right_mode_(right_mode)
+    , bottom_mode_(bottom_mode)
+    , top_mode_(top_mode)
+    // геометрия: центры
+    , geom_cc_("geom_cc", Location2D::CellCenter, ny_cells_, nx_cells_)
+    // геометрия: грани
+    , geom_fx_("geom_fx", Location2D::FaceX, ny_cells_, nx_cells_ + 1)
+    , geom_fy_("geom_fy", Location2D::FaceY, ny_cells_ + 1, nx_cells_)
+    // скорости в центрах
+    , u_n_   ("u_n",    Location2D::CellCenter, ny_cells_, nx_cells_)
+    , u_half_("u_half", Location2D::CellCenter, ny_cells_, nx_cells_)
+    , u_np1_ ("u_np1",  Location2D::CellCenter, ny_cells_, nx_cells_)
+    , v_n_   ("v_n",    Location2D::CellCenter, ny_cells_, nx_cells_)
+    , v_half_("v_half", Location2D::CellCenter, ny_cells_, nx_cells_)
+    , v_np1_ ("v_np1",  Location2D::CellCenter, ny_cells_, nx_cells_)
+    // скорости на гранях
+    , u_fx_     ("u_fx",      Location2D::FaceX, ny_cells_, nx_cells_ + 1)
+    , v_fx_     ("v_fx",      Location2D::FaceX, ny_cells_, nx_cells_ + 1)
+    , u_fy_     ("u_fy",      Location2D::FaceY, ny_cells_ + 1, nx_cells_)
+    , v_fy_     ("v_fy",      Location2D::FaceY, ny_cells_ + 1, nx_cells_)
+    , u_fx_prev_("u_fx_prev", Location2D::FaceX, ny_cells_, nx_cells_ + 1)
+    , v_fx_prev_("v_fx_prev", Location2D::FaceX, ny_cells_, nx_cells_ + 1)
+    , u_fy_prev_("u_fy_prev", Location2D::FaceY, ny_cells_ + 1, nx_cells_)
+    , v_fy_prev_("v_fy_prev", Location2D::FaceY, ny_cells_ + 1, nx_cells_)
+    // давление
+    , p_cons_  ("p_cons",   Location2D::CellCenter, ny_cells_, nx_cells_)
+    , p_stream_("p_stream", Location2D::CellCenter, ny_cells_, nx_cells_)
+    // давление на гранях
+    , p_fx_("p_fx", Location2D::FaceX, ny_cells_, nx_cells_ + 1)
+    , p_fy_("p_fy", Location2D::FaceY, ny_cells_ + 1, nx_cells_)
+    // Пуассон
+    , A_     ("A",      Location2D::CellCenter, ny_cells_, nx_cells_)
+    , rhs_   ("rhs",    Location2D::CellCenter, ny_cells_, nx_cells_)
+    , p_corr_("p_corr", Location2D::CellCenter, ny_cells_, nx_cells_)
 {
-    grid_t.push_back(cur_t);
+    // начальное время
+    grid_t_.clear();
+    grid_t_.push_back(0.0);
 
-    auto border_u = [this](const std::pair<double,double>& p) { return this->border_func_u(p); };
-    auto border_v = [this](const std::pair<double,double>& p) { return this->border_func_v(p); };
+    // Генерация геометрии
+    build_uniform_geom_cc();
+    build_uniform_geom_faces();
 
-    auto init_cell = [&](size_t y, size_t x, auto& cell, auto func, auto border) {
-        cell.L_x() = (x == 0)        ? border(grid_xy[y][x].L_x()) : func(grid_xy[y][x].L_x());
-        cell.R_x() = (x == cnt_xy-1) ? border(grid_xy[y][x].R_x()) : func(grid_xy[y][x].R_x());
-        cell.C()   = func(grid_xy[y][x].C());
-        cell.L_y() = (y == 0)        ? border(grid_xy[y][x].L_y()) : func(grid_xy[y][x].L_y());
-        cell.R_y() = (y == cnt_xy-1) ? border(grid_xy[y][x].R_y()) : func(grid_xy[y][x].R_y());
-    };
+    // Начальные условия
+    init_initial_conditions(start_u, start_v);
 
-    // #pragma omp parallel for
-    for (size_t i = 0; i < cnt_xy; i++) {
-        init_cell(i, 0, layer_u_current[i][0], start_u, border_u);
-        init_cell(i, 0, layer_v_current[i][0], start_v, border_v);
-        init_cell(i, cnt_xy-1, layer_u_current[i][cnt_xy-1], start_u, border_u);
-        init_cell(i, cnt_xy-1, layer_v_current[i][cnt_xy-1], start_v, border_v);
-        init_cell(0, i, layer_u_current[0][i], start_u, border_u);
-        init_cell(0, i, layer_v_current[0][i], start_v, border_v);
-        init_cell(cnt_xy-1, i, layer_u_current[cnt_xy-1][i], start_u, border_u);
-        init_cell(cnt_xy-1, i, layer_v_current[cnt_xy-1][i], start_v, border_v);
-    }
-    
-    // #pragma omp parallel for collapse(2)
-    for (size_t i_y = 1; i_y < cnt_xy-1; i_y++) {
-        for (size_t i_x = 1; i_x < cnt_xy-1; i_x++) {
-            init_cell(i_y, i_x, layer_u_current[i_y][i_x], start_u, border_u);
-            init_cell(i_y, i_x, layer_v_current[i_y][i_x], start_v, border_v);
+    u_fx_prev_ = u_fx_;
+    v_fx_prev_ = v_fx_;
+    u_fy_prev_ = u_fy_;
+    v_fy_prev_ = v_fy_;
+
+    // Стартовое давление = 0
+    auto &pcc = p_cons_.data();
+    auto &ps  = p_stream_.data();
+    for (std::size_t j = 0; j < ny_cells_; ++j)
+        for (std::size_t i = 0; i < nx_cells_; ++i) {
+            pcc(j,i) = 0.0;
+            ps(j,i)  = 0.0;
+        }
+
+    // Давление на гранях = 0
+    auto &pfx = p_fx_.data();
+    auto &pfy = p_fy_.data();
+    for (std::size_t j = 0; j < ny_cells_; ++j)
+        for (std::size_t i = 0; i < nx_cells_ + 1; ++i)
+            pfx(j, i) = 0.0;
+
+    for (std::size_t j = 0; j < ny_cells_ + 1; ++j)
+        for (std::size_t i = 0; i < nx_cells_; ++i)
+            pfy(j, i) = 0.0;
+
+    // Строим матрицу Пуассона
+    build_poisson_matrix();
+
+    // Вычисляем первый шаг по времени
+    computeTau();
+}
+
+// =======================
+//   ГЕНЕРАЦИЯ СЕТКИ: ЦЕНТРЫ
+// =======================
+
+void Cabaret::build_uniform_geom_cc()
+{
+    auto &g = geom_cc_.data();
+    for (std::size_t j = 0; j < ny_cells_; ++j) {
+        for (std::size_t i = 0; i < nx_cells_; ++i) {
+            double x = ax_ + (static_cast<double>(i) + 0.5) * hx_;
+            double y = cy_ + (static_cast<double>(j) + 0.5) * hy_;
+            g(j,i) = {x, y};
         }
     }
 }
 
+// =======================
+//   ГЕНЕРАЦИЯ СЕТКИ: ГРАНИ
+// =======================
 
-//
-// Не учитывает граничные условия
-//
-void Cabaret::gaussSeidel(std::vector<Side<double>>& coeff, std::vector<Side<double>>& P, std::vector<Side<double>>& RHS) {
-    double residual = 0.0;
-    size_t iteration = 0;
-    const double epsilon = 1e-6;
-    const size_t max_iterations = 100000;
-    
-    // на всякий случай проверить на простом случае
-    do {
-        residual = 0.0;
-        for (size_t i_y = 0; i_y < cnt_xy; i_y++) {
-            for (size_t i_x = 0; i_x < cnt_xy; i_x++) {
-                double old_value = P[i_y][i_x].C();
-                double sum = 0.0;
+void Cabaret::build_uniform_geom_faces()
+{
+    auto &gFx = geom_fx_.data();
+    auto &gFy = geom_fy_.data();
 
-                // Коэффициенты
-                double C = coeff[i_y][i_x].C();
-                double L_val = coeff[i_y][i_x].L_x();
-                double R_val = coeff[i_y][i_x].R_x();
-                double B_val = coeff[i_y][i_x].L_y();
-                double T_val = coeff[i_y][i_x].R_y();
-
-                // Определение индексов соседей с учётом периодичности
-                size_t left_x   = (i_x == 0)        ? cnt_xy - 1 : i_x - 1;
-                size_t right_x  = (i_x == cnt_xy-1) ? 0          : i_x + 1;
-                size_t bottom_y = (i_y == 0)        ? cnt_xy - 1 : i_y - 1;
-                size_t top_y    = (i_y == cnt_xy-1) ? 0          : i_y + 1;
-
-                // Всегда добавляем всех соседей (периодичность уже учтена в индексах)
-                sum += L_val * P[i_y][left_x].C();
-                sum += R_val * P[i_y][right_x].C();
-                sum += B_val * P[bottom_y][i_x].C();
-                sum += T_val * P[top_y][i_x].C();
-
-                // Обновление значения давления
-                P[i_y][i_x].C() = (RHS[i_y][i_x].C() - sum) / C;
-                residual += std::pow(P[i_y][i_x].C() - old_value, 2);
-            }
-        }
-        residual = std::sqrt(residual / (cnt_xy * cnt_xy));
-        iteration++;
-    } while (residual > epsilon && iteration < max_iterations);
-    // std::cout << "Seidel iterations: " << iteration << std::endl;
-};
-
-
-//
-// Не учитывает граничные условия
-//
-void Cabaret::conjugateGradient(std::vector<Side<double>>& coeff, std::vector<Side<double>>& P, std::vector<Side<double>>& RHS) {
-    const double epsilon = 1e-10;
-    const size_t max_iterations = 100000;
-    
-    // Вспомогательные векторы
-    std::vector<Side<double>> r(cnt_xy, Side<double>(cnt_xy));        // невязка
-    std::vector<Side<double>> p(cnt_xy, Side<double>(cnt_xy));        // направление
-    std::vector<Side<double>> Ap(cnt_xy, Side<double>(cnt_xy));       // A * p
-    
-    // Вычисление начальной невязки: r0 = RHS - A * P0
-    matrixVectorProduct(coeff, P, Ap);
-    for (size_t i = 0; i < cnt_xy; i++) {
-        for (size_t j = 0; j < cnt_xy; j++) {
-            r[i][j].C() = RHS[i][j].C() - Ap[i][j].C();
-            p[i][j].C() = r[i][j].C();
+    // FaceX: (i, j+1/2), i = 0..nx_cells_, j = 0..ny_cells_-1
+    for (std::size_t j = 0; j < ny_cells_; ++j) {
+        double y = cy_ + (static_cast<double>(j) + 0.5) * hy_;   // тот же y, что и у центров
+        for (std::size_t i = 0; i < nx_cells_ + 1; ++i) {
+            double x = ax_ + static_cast<double>(i) * hx_;       // целые узлы по x
+            gFx(j, i) = {x, y};
         }
     }
-    
-    double r_norm = norm(r);
-    double r_norm_initial = r_norm;
-    size_t iteration = 0;
-    
-    if (r_norm_initial < epsilon) {
-        return; // Начальное приближение уже достаточно хорошее
+
+    // FaceY: (i+1/2, j), i = 0..nx_cells_-1, j = 0..ny_cells_
+    for (std::size_t j = 0; j < ny_cells_ + 1; ++j) {
+        double y = cy_ + static_cast<double>(j) * hy_;           // целые узлы по y
+        for (std::size_t i = 0; i < nx_cells_; ++i) {
+            double x = ax_ + (static_cast<double>(i) + 0.5) * hx_; // как центры по x
+            gFy(j, i) = {x, y};
+        }
     }
-    
-    do {
-        // Вычисляем A * p
-        matrixVectorProduct(coeff, p, Ap);
-        
-        // Вычисляем alpha
-        double pAp = dotProduct(p, Ap);
-        if (std::abs(pAp) < 1e-15) {
-            break; // Предотвращение деления на ноль
-        }
-        
-        double alpha = dotProduct(r, r) / pAp;
-        
-        // Обновляем решение и невязку
-        for (size_t i = 0; i < cnt_xy; i++) {
-            for (size_t j = 0; j < cnt_xy; j++) {
-                P[i][j].C() += alpha * p[i][j].C();
-                r[i][j].C() -= alpha * Ap[i][j].C();
-            }
-        }
-        
-        // Вычисляем beta
-        double r_norm_new = norm(r);
-        double beta = (r_norm_new * r_norm_new) / (r_norm * r_norm);
-        
-        // Обновляем направление
-        for (size_t i = 0; i < cnt_xy; i++) {
-            for (size_t j = 0; j < cnt_xy; j++) {
-                p[i][j].C() = r[i][j].C() + beta * p[i][j].C();
-            }
-        }
-        
-        r_norm = r_norm_new;
-        iteration++;
-        
-    } while (r_norm > epsilon * r_norm_initial && iteration < max_iterations);
-    
-    // std::cout << "CG iterations: " << iteration << std::endl;
 }
 
+// =======================
+//   НАЧАЛЬНЫЕ УСЛОВИЯ
+// =======================
 
+void Cabaret::init_initial_conditions(
+    double (*start_u)(const std::pair<double,double>&),
+    double (*start_v)(const std::pair<double,double>&))
+{
+    auto &geomCC = geom_cc_.data();
+    auto &geomFx = geom_fx_.data();
+    auto &geomFy = geom_fy_.data();
 
-void Cabaret::computeIPhase() {
-    /*
-        Вычисление промежуточных значений в центре
-    */
-    // #pragma omp parallel for collapse(2)
-    for (size_t i_y = 0; i_y < cnt_xy; i_y++) {
-        for (size_t i_x = 0; i_x < cnt_xy; i_x++) {
-            double coeff = h_t_2 / h_xy;
-            auto& u_cur = layer_u_current[i_y][i_x];
-            auto& v_cur = layer_v_current[i_y][i_x];
-            
-            layer_u_half[i_y][i_x].C() = u_cur.C() - coeff * (
-                (u_cur.R_x() * u_cur.R_x() - u_cur.L_x() * u_cur.L_x()) +
-                (u_cur.R_y() * v_cur.R_y() - u_cur.L_y() * v_cur.L_y())
-            );
-            
-            layer_v_half[i_y][i_x].C() = v_cur.C() - coeff * (
-                (u_cur.R_x() * v_cur.R_x() - u_cur.L_x() * v_cur.L_x()) +
-                (v_cur.R_y() * v_cur.R_y() - v_cur.L_y() * v_cur.L_y())
-            );
-        }
-    }
-    if(!isGridSymmetric(layer_u_half, SymmetryMode::CONSERVATIVE, 1e-7)) {
-        std::cout << "layer_u_half is not symmetric in computeIPhase()" << std::endl;
-    }
-    if(!isGridSymmetric(layer_v_half, SymmetryMode::CONSERVATIVE, 1e-7)) {
-        std::cout << "layer_v_half is not symmetric in computeIPhase()" << std::endl;
-    }
-    if(!checkCells(layer_u_half))
-        std::cout << "layer_u_half cells wrong in computeIPhase()" << std::endl;
-    if(!checkCells(layer_v_half))
-        std::cout << "layer_v_half cells wrong in computeIPhase()" << std::endl;
+    auto &u_n    = u_n_.data();
+    auto &u_half = u_half_.data();
+    auto &u_np1  = u_np1_.data();
 
-    /*
-        Поиск давления
-    */
+    auto &v_n    = v_n_.data();
+    auto &v_half = v_half_.data();
+    auto &v_np1  = v_np1_.data();
 
-    std::vector<Side<double>> RHS(cnt_xy, Side<double>(cnt_xy));        // Правая часть СЛАУ на давление
-    
-    //
-    // Поиск правой части
-    //
+    auto &u_fx   = u_fx_.data();
+    auto &v_fx   = v_fx_.data();
+    auto &u_fy   = u_fy_.data();
+    auto &v_fy   = v_fy_.data();
 
-    const double factor = -1.0 / (h_t * h_xy);
-    // #pragma omp parallel for collapse(2)
-    for (size_t i_y = 0; i_y < cnt_xy; i_y++) {
-        for (size_t i_x = 0; i_x < cnt_xy; i_x++) {
-            // Производная по x (компонента u)
-            double du;
-            if (mode == PERIODIC)
-                if (i_x == 0)                       du = layer_u_half[i_y][1].C() - layer_u_half[i_y][cnt_xy-1].C();    // Левая граница
-                else if (i_x == cnt_xy-1)           du = layer_u_half[i_y][0].C() - layer_u_half[i_y][cnt_xy-2].C();    // Правая граница
-                else                                du = layer_u_half[i_y][i_x+1].C() - layer_u_half[i_y][i_x-1].C();   // Внутренние точки
+    // Центры
+    for (std::size_t j = 0; j < ny_cells_; ++j) {
+        for (std::size_t i = 0; i < nx_cells_; ++i) {
+            const auto &pos = geomCC(j, i);
 
-            else
-                if (i_x == 0)                       du = layer_u_half[i_y][1].C();                                      // Левая граница
-                else if (i_x == cnt_xy - 1)         du = layer_u_half[i_y][cnt_xy-2].C();                               // Правая граница
-                else                                du = layer_u_half[i_y][i_x+1].C() - layer_u_half[i_y][i_x-1].C();   // Внутренние точки
+            double u0 = start_u ? start_u(pos) : 0.0;
+            double v0 = start_v ? start_v(pos) : 0.0;
 
-            // Производная по y (компонента v)
-            double dv;
-            if (mode == PERIODIC) 
-                if (i_y == 0)                       dv = layer_v_half[1][i_x].C() - layer_v_half[cnt_xy-1][i_x].C();    // Нижняя граница
-                else if (i_y == cnt_xy-1)           dv = layer_v_half[0][i_x].C() - layer_v_half[cnt_xy-2][i_x].C();    // Верхняя граница
-                else                                dv = layer_v_half[i_y+1][i_x].C() - layer_v_half[i_y-1][i_x].C();   // Внутренние точки
+            u_n(j,i)    = u0;
+            u_half(j,i) = u0;
+            u_np1(j,i)  = u0;
 
-            else
-                if (i_y == 0)                       dv = layer_v_half[1][i_x].C();                                      // Нижняя граница
-                else if (i_y == cnt_xy - 1)         dv = layer_v_half[cnt_xy-1][i_x].C();                               // Верхняя граница
-                else                                dv = layer_v_half[i_y+1][i_x].C() - layer_v_half[i_y-1][i_x].C();   // Внутренние точки
-
-            RHS[i_y][i_x].C() = factor * (du + dv);
-        }
-    }
-    
-    //
-    // Поиск консервативного давления методом Гаусса-Зейделя
-    //
-
-    // Подготовка коэффициентов для пятидиагональной матрицы
-    std::vector<Side<double>> coeff(cnt_xy, Side<double>(cnt_xy));
-    const double h2_inv = 1.0 / (h_xy * h_xy);
-
-    // #pragma omp parallel for collapse(2)
-    for (size_t i_y = 0; i_y < cnt_xy; i_y++) {
-        for (size_t i_x = 0; i_x < cnt_xy; i_x++) {
-            coeff[i_y][i_x].L_x() = h2_inv;
-            coeff[i_y][i_x].R_x() = h2_inv;
-            coeff[i_y][i_x].C()   = -4.0 * h2_inv;
-            coeff[i_y][i_x].L_y() = h2_inv;
-            coeff[i_y][i_x].R_y() = h2_inv;
+            v_n(j,i)    = v0;
+            v_half(j,i) = v0;
+            v_np1(j,i)  = v0;
         }
     }
 
-    // Поиск консервативных значений давления
-    conjugateGradient(coeff, layer_p_cons, RHS);
-    if(!isGridSymmetric(layer_p_cons, SymmetryMode::CONSERVATIVE, 1e-9)) {
-        std::cout << "layer_p_cons is not symmetric in computeIPhase()" << std::endl;
-    }
-    if(!checkCells(layer_p_cons))
-        std::cout << "layer_p_cons cells wrong in computeIPhase()" << std::endl;
-
-    //
-    // Поиск потоковых значений давления
-    //
-    auto avg4 = [&](int i1, int j1, int i2, int j2, int i3, int j3, int i4, int j4) {
-        double sum = 0.0;
-        int count = 0;
-
-        auto add = [&](int i, int j) {
-            // Если периодические границы
-            if (mode == border_mode::PERIODIC) {
-                i = (i + cnt_xy) % cnt_xy;
-                j = (j + cnt_xy) % cnt_xy;
-                sum += layer_p_cons[i][j].C();
-                count++;
-            }
-            // Если статические
-            else {
-                if (i >= 0 && i < static_cast<int>(cnt_xy) && j >= 0 && j < static_cast<int>(cnt_xy)) {
-                    sum += layer_p_cons[i][j].C();
-                    count++;
-                }
-            }
-        };
-
-        add(i1, j1); add(i2, j2); add(i3, j3); add(i4, j4);
-        return count ? sum / count : 0.0;
-    };
-
-    auto avg2 = [&](int i1, int j1, int i2, int j2) {
-        return avg4(i1, j1, i2, j2, -1, -1, -1, -1);
-    };
-
-    auto avg1 = [&](int i, int j) {
-        return avg4(i, j, -1, -1, -1, -1, -1, -1);
-    };
-
-    // Универсальная функция для всех точек сетки
-    auto set_pressure = [&](int i, int j) {
-        bool left_edge   = (j == 0);
-        bool right_edge  = (j == (int) cnt_xy - 1);
-        bool bottom_edge = (i == 0);
-        bool top_edge    = (i == (int) cnt_xy - 1);
-
-        // индексы соседей
-        int im1 = (mode == border_mode::PERIODIC) ? (i - 1 + cnt_xy) % cnt_xy : i - 1;
-        int ip1 = (mode == border_mode::PERIODIC) ? (i + 1) % cnt_xy : i + 1;
-        int jm1 = (mode == border_mode::PERIODIC) ? (j - 1 + cnt_xy) % cnt_xy : j - 1;
-        int jp1 = (mode == border_mode::PERIODIC) ? (j + 1) % cnt_xy : j + 1;
-
-        if (mode == border_mode::PERIODIC) {
-            // Периодическая версия
-            layer_p_stream[i][j].L_x() = avg4(im1, jm1, i, jm1, im1, j, i, j);
-            layer_p_stream[i][j].R_x() = avg4(im1, j, i, j, i, jp1, im1, jp1);
-            layer_p_stream[i][j].L_y() = avg4(i, jm1, ip1, jm1, ip1, j, i, j);
-            layer_p_stream[i][j].R_y() = avg4(i, j, ip1, j, ip1, jp1, i, jp1);
-        } else {
-            // Статическая версия
-            layer_p_stream[i][j].L_x() = left_edge ?
-                (bottom_edge || top_edge ? avg1(i, j) : avg2(i - 1, j, i, j)) :
-                avg4(i - 1, j - 1, i, j - 1, i - 1, j, i, j);
-
-            layer_p_stream[i][j].R_x() = right_edge ?
-                (bottom_edge || top_edge ? avg1(i, j) : avg2(i - 1, j, i, j)) :
-                avg4(i - 1, j, i, j, i - 1, j + 1, i, j + 1);
-
-            layer_p_stream[i][j].L_y() = bottom_edge ?
-                (left_edge || right_edge ? avg1(i, j) : avg2(i, j, i + 1, j)) :
-                avg4(i, j - 1, i + 1, j - 1, i, j, i + 1, j);
-
-            layer_p_stream[i][j].R_y() = top_edge ?
-                (left_edge || right_edge ? avg1(i, j) : avg2(i, j, i, j + 1)) :
-                avg4(i, j, i + 1, j, i, j + 1, i + 1, j + 1);
-        }
-    };
-
-    // Обработка всех точек сетки
-    // #pragma omp parallel for collapse(2)
-    for (int i = 0; i < static_cast<int>(cnt_xy); i++) {
-        for (int j = 0; j < static_cast<int>(cnt_xy); j++) {
-            set_pressure(i, j);
+    // FaceX: (i, j+1/2)
+    for (std::size_t j = 0; j < ny_cells_; ++j) {
+        for (std::size_t i = 0; i < nx_cells_ + 1; ++i) {
+            const auto &pos = geomFx(j, i);
+            double u0 = start_u ? start_u(pos) : 0.0;
+            double v0 = start_v ? start_v(pos) : 0.0;
+            u_fx(j,i) = u0;
+            v_fx(j,i) = v0;
         }
     }
-    if(!isGridSymmetric(layer_p_stream, SymmetryMode::FLUX, 1e-7)) {
-        std::cout << "layer_p_stream is not symmetric in computeIPhase()" << std::endl;
-    }
-    if(!checkCells(layer_u_half))
-        std::cout << "layer_p_stream cells wrong in computeIPhase()" << std::endl;
-    
-    
-    /*
-        Вычисление конечных консервативных значений на половинчатом временном слое
-    */
-    // #pragma omp parallel for collapse(2)
-    for (size_t i_y = 0; i_y < cnt_xy; i_y++) {
-        for (size_t i_x = 0; i_x < cnt_xy; i_x++) {
-            layer_u_half[i_y][i_x].C() = layer_u_half[i_y][i_x].C() - (h_t_2 / rho) * 
-            (
-                (layer_p_stream[i_y][i_x].R_x() + layer_p_stream[i_y][i_x].R_y()) -
-                (layer_p_stream[i_y][i_x].L_x() + layer_p_stream[i_y][i_x].L_y())
-            ) / (h_xy * 2);
 
-            layer_v_half[i_y][i_x].C() = layer_v_half[i_y][i_x].C() - (h_t_2 / rho) * 
-            (
-                (layer_p_stream[i_y][i_x].R_y() + layer_p_stream[i_y][i_x].L_y()) -
-                (layer_p_stream[i_y][i_x].R_x() + layer_p_stream[i_y][i_x].L_x())
-            ) / (h_xy * 2);
+    // FaceY: (i+1/2, j)
+    for (std::size_t j = 0; j < ny_cells_ + 1; ++j) {
+        for (std::size_t i = 0; i < nx_cells_; ++i) {
+            const auto &pos = geomFy(j, i);
+            double u0 = start_u ? start_u(pos) : 0.0;
+            double v0 = start_v ? start_v(pos) : 0.0;
+            u_fy(j,i) = u0;
+            v_fy(j,i) = v0;
         }
     }
-    if(!isGridSymmetric(layer_u_half, SymmetryMode::CONSERVATIVE, 1e-7)) {
-        std::cout << "layer_u_half is not symmetric in end of computeIPhase()" << std::endl;
-    }
-    if(!checkCells(layer_u_half))
-        std::cout << "layer_u_half cells wrong in end of computeIPhase()" << std::endl;
-    if(!checkCells(layer_v_half))
-        std::cout << "layer_v_half cells wrong in end of computeIPhase()" << std::endl;
 }
 
+// =======================
+//   МАТРИЦА ПУАССОНА
+// =======================
 
+void Cabaret::build_poisson_matrix()
+{
+    double inv_hx2 = 1.0 / (hx_ * hx_);
+    double inv_hy2 = 1.0 / (hy_ * hy_);
 
-void Cabaret::computeIIPhase() {
-    for (size_t i = 0; i < cnt_xy; ++i)
-        for (size_t j = 0; j < cnt_xy; ++j) {
-            layer_u_next[i][j].L_x() = layer_u_current[i][j].C();
-            layer_u_next[i][j].R_x() = layer_u_current[i][j].C();
-            layer_u_next[i][j].L_y() = layer_u_current[i][j].C();
-            layer_u_next[i][j].R_y() = layer_u_current[i][j].C();
+    auto &Adata = A_.data();
 
-            layer_v_next[i][j].L_x() = layer_v_current[i][j].C();
-            layer_v_next[i][j].R_x() = layer_v_current[i][j].C();
-            layer_v_next[i][j].L_y() = layer_v_current[i][j].C();
-            layer_v_next[i][j].R_y() = layer_v_current[i][j].C();
+    for (std::size_t j = 0; j < ny_cells_; ++j) {
+        for (std::size_t i = 0; i < nx_cells_; ++i) {
+            Stencil5 st;
+
+            bool is_left   = (i == 0);
+            bool is_right  = (i == nx_cells_ - 1);
+            bool is_bottom = (j == 0);
+            bool is_top    = (j == ny_cells_ - 1);
+
+            if (is_left || is_right || is_bottom || is_top) {
+                // Dirichlet: p = 0 на границе
+                st.C = 1.0;
+                st.L = st.R = st.B = st.T = 0.0;
+            } else {
+                st.C = -2.0 * (inv_hx2 + inv_hy2);
+                st.L =  inv_hx2;
+                st.R =  inv_hx2;
+                st.B =  inv_hy2;
+                st.T =  inv_hy2;
+            }
+
+            Adata(j, i) = st;
         }
+    }
+}
 
-    /*
-        Вычисление промежуточной потоковой скорости
-    */
+// =======================
+//   RHS ДЛЯ УРАВНЕНИЯ НА ДАВЛЕНИЕ: ФАЗА I
+// =======================
 
-    const size_t n = cnt_xy - 1;
-    auto& u_cur  = layer_u_current;
-    auto& v_cur  = layer_v_current;
-    auto& u_half = layer_u_half;
-    auto& v_half = layer_v_half;
-    auto& u_next = layer_u_next;
-    auto& v_next = layer_v_next;
+void Cabaret::build_poisson_rhs_phase1()
+{
+    // Пока базовая версия: rhs = -(rho / tau) div(u_half) в центрах
+    double inv_2hx = 1.0 / (2.0 * hx_);
+    double inv_2hy = 1.0 / (2.0 * hy_);
+    double factor  = -rho0_ / std::max(tau_, 1e-12);
 
-    auto same_sign = [&](double a, double b) {
-        return (a > 0 && b > 0) || (a < 0 && b < 0);
-    };
+    auto &rhs   = rhs_.data();
+    auto &u_h   = u_half_.data();
+    auto &v_h   = v_half_.data();
 
-    // Лямбды обработки граней
-    auto process_x_face = [&](size_t i, size_t j, bool right) {
-        size_t l = right ? j     : j - 1;
-        size_t r = right ? j + 1 : j;
-        double uL = u_half[i][l].C(), uR = u_half[i][r].C();
-        double vL = v_half[i][l].C(), vR = v_half[i][r].C();
+    for (std::size_t j = 0; j < ny_cells_; ++j) {
+        for (std::size_t i = 0; i < nx_cells_; ++i) {
 
-        auto& u = u_next[i][j];
-        auto& v = v_next[i][j];
-        auto& uc = u_cur[i];
-        auto& vc = v_cur[i];
+            bool left_edge   = (i == 0);
+            bool right_edge  = (i == nx_cells_ - 1);
+            bool bottom_edge = (j == 0);
+            bool top_edge    = (j == ny_cells_ - 1);
 
-        double eps = 1e-9;
-
-        if (right) {
-            if (same_sign(uL, uR) && std::abs(uL) > eps && std::abs(uR) > eps) {
-                // одинаковые не малые знаки
-                if (uL > 0) {
-                    u.R_x() = 2*uL - uc[j].L_x();
-                    v.R_x() = 2*vL - vc[j].L_x();
-                } else {
-                    u.R_x() = 2*uR - uc[j+1].R_x();
-                    v.R_x() = 2*vR - vc[j+1].R_x();
-                }
-            } else {
-                u.R_x() = 0.5*(uL + uR);
-                v.R_x() = 0.5*(vL + vR);
-            }
-            // if (uL * uR > eps) { // одинаковый знак
-            //     if (uL > eps)  { u.R_x() = 2*uL - uc[j].L_x();   v.R_x() = 2*vL - vc[j].L_x(); }
-            //     else         { u.R_x() = 2*uR - uc[j+1].R_x(); v.R_x() = 2*vR - vc[j+1].R_x(); }
-            // // } else if (uL < -eps && uR > eps) { // assymetry here
-            // //                    u.R_x() = 0;                    v.R_x() = v_cur[i][j].L_x();
-            // // } else {
-            // //     u.R_x() = std::max(std::abs(2*uL - uc[j].L_x()), std::abs(2*uR - uc[j+1].R_x()));
-            // //     v.R_x() = std::max(std::abs(2*vL - vc[j].L_x()), std::abs(2*vR - vc[j+1].R_x()));
-            // // }
-            // } else {
-            //     u.R_x() = (uL + uR) * 0.5;
-            //     v.R_x() = (vL + vR) * 0.5;
-            // }
-        } else {
-            if (same_sign(uL, uR) && std::abs(uL) > eps && std::abs(uR) > eps) {
-                // одинаковые не малые знаки
-                if (uL > 0) {
-                    u.L_x() = 2*uL - uc[j-1].L_x();
-                    v.L_x() = 2*vL - vc[j-1].L_x();
-                } else {
-                    u.L_x() = 2*uR - uc[j].R_x();
-                    v.L_x() = 2*vR - vc[j].R_x();
-                }
-            } else {
-                u.L_x() = 0.5*(uL + uR);
-                v.L_x() = 0.5*(vL + vR);
-            }
-            // if (uL * uR > eps) { // одинаковый знак
-            //     if (uL > eps)  { u.L_x() = 2*uL - uc[j-1].L_x(); v.L_x() = 2*vL - vc[j-1].L_x(); }
-            //     else         { u.L_x() = 2*uR - uc[j].R_x();   v.L_x() = 2*vR - vc[j].R_x(); }
-            // // } else if (uL < -eps && uR > eps) { // assymetry here
-            // //                    u.L_x() = 0;                    v.L_x() = v_cur[i][j-1].L_x();
-            // // } else {
-            // //     u.L_x() = std::max(std::abs(2*uL - uc[j-1].L_x()), std::abs(2*uR - uc[j].R_x()));
-            // //     v.L_x() = std::max(std::abs(2*vL - vc[j-1].L_x()), std::abs(2*vR - vc[j].R_x()));
-            // // }
-            // } else {
-            //     u.L_x() = (uL + uR) * 0.5;
-            //     v.L_x() = (vL + vR) * 0.5;
-            // }
-        }
-    };
-
-    auto process_y_face = [&](size_t i, size_t j, bool top) {
-        size_t b = top ? i     : i - 1;
-        size_t t = top ? i + 1 : i;
-        double uB = u_half[b][j].C(), uT = u_half[t][j].C();
-        double vB = v_half[b][j].C(), vT = v_half[t][j].C();
-
-        auto& u = u_next[i][j];
-        auto& v = v_next[i][j];
-        auto& uc = u_cur;
-        auto& vc = v_cur;
-
-        double eps = 1e-9;
-
-        if (top) {
-            if (same_sign(vB, vT) && std::abs(vB) > eps && std::abs(vT) > eps) {
-                // одинаковые не малые знаки
-                if (vB > 0) {
-                    u.R_y() = 2*uB - uc[i][j].L_y();
-                    v.R_y() = 2*vB - vc[i][j].L_y();
-                } else {
-                    u.R_y() = 2*uT - uc[i+1][j].R_y();
-                    v.R_y() = 2*vT - vc[i+1][j].R_y();
-                }
-            } else {
-                u.R_y() = 0.5*(uT + uB);
-                v.R_y() = 0.5*(vT + vB);
-            }
-            // if (vB * vT > eps) {
-            //     // оставить
-            //     if (vB > eps)  { u.R_y() = 2*uB - uc[i][j].L_y();     v.R_y() = 2*vB - vc[i][j].L_y(); }
-            //     else           { u.R_y() = 2*uT - uc[i+1][j].R_y();   v.R_y() = 2*vT - vc[i+1][j].R_y(); }
-            // // } else if (vB < -eps && vT > eps) { // assymetry here
-            // //                    u.R_y() = u_cur[i][j].L_y();         v.R_y() = 0;
-
-            // // } else {
-            // //     u.R_y() = std::max(std::abs(2*uB - uc[i][j].L_y()), std::abs(2*uT - uc[i+1][j].R_y()));
-            // //     v.R_y() = std::max(std::abs(2*vB - vc[i][j].L_y()), std::abs(2*vT - vc[i+1][j].R_y()));
-            // // }
-            // // else if vb*vt < -eps
-            // // ...
-            // } else {
-            //     u.R_y() = (uT + uB) * 0.5;
-            //     v.R_y() = (vT + vB) * 0.5;
-            // }
-
-            // что то по модулю меньше eps
-            // else
-            // ...
-
-        } else {
-            if (same_sign(vB, vT) && std::abs(vB) > eps && std::abs(vT) > eps) {
-                // одинаковые не малые знаки
-                if (vB > 0) {
-                    u.L_y() = 2*uB - uc[i-1][j].L_y();
-                    v.L_y() = 2*vB - vc[i-1][j].L_y();
-                } else {
-                    u.L_y() = 2*uT - uc[i][j].R_y();
-                    v.L_y() = 2*vT - vc[i][j].R_y();
-                }
-            } else {
-                u.L_y() = 0.5*(uT + uB);
-                v.L_y() = 0.5*(vT + vB);
-            }
-            // if (vB * vT > eps) {
-            //     if (vB > eps)  { u.L_y() = 2*uB - uc[i-1][j].L_y();   v.L_y() = 2*vB - vc[i-1][j].L_y(); }
-            //     else           { u.L_y() = 2*uT - uc[i][j].R_y();     v.L_y() = 2*vT - vc[i][j].R_y(); }
-            // // } else if (vB < -eps && vT > eps) { // assymetry here
-            // //                    u.L_y() = u_cur[i-1][j].R_y();       v.L_y() = 0;
-            // // } else if (vB > eps && vT < -eps) { // assymetry here
-            // //                    u.L_y() = u_cur[i][j].L_y();         v.L_y() = 0;
-            // // } else {
-            // //     u.L_y() = std::max(std::abs(2*uB - uc[i-1][j].L_y()), std::abs(2*uT - uc[i][j].R_y()));
-            // //     v.L_y() = std::max(std::abs(2*vB - vc[i-1][j].L_y()), std::abs(2*vT - vc[i][j].R_y()));
-            // // }
-            // } else {
-            //     u.L_y() = (uT + uB) * 0.5;
-            //     v.L_y() = (vT + vB) * 0.5;
-            // }
-        }
-    };
-
-    // Основной цикл с обработкой границ
-    // #pragma omp parallel for collapse(2)
-    for (size_t i = 0; i <= n; i++) {
-        size_t i_src = (i == 0) ? n - 1 : (i == n ? 1 : i);
-
-        for (size_t j = 0; j <= n; j++) {
-            size_t j_src = (j == 0) ? n - 1 : (j == n ? 1 : j);
-
-            // Граничные условия
-            if (i == 0 || i == n || j == 0 || j == n) {
-                u_next[i][j].L_x() = u_next[i_src][j].R_x();
-                u_next[i][j].R_x() = u_next[i_src][j].L_x();
-                u_next[i][j].L_y() = u_next[i][j_src].R_y();
-                u_next[i][j].R_y() = u_next[i][j_src].L_y();
-
-                v_next[i][j].L_x() = v_next[i_src][j].R_x();
-                v_next[i][j].R_x() = v_next[i_src][j].L_x();
-                v_next[i][j].L_y() = v_next[i][j_src].R_y();
-                v_next[i][j].R_y() = v_next[i][j_src].L_y();
+            if (left_edge || right_edge || bottom_edge || top_edge) {
+                rhs(j, i) = 0.0;
                 continue;
             }
 
-            // Основная обработка граней
-            if (j > 0) process_x_face(i, j, false);
-            if (j < n) process_x_face(i, j, true);
-            if (i > 0) process_y_face(i, j, false);
-            if (i < n) process_y_face(i, j, true);
+            std::size_t iL = i - 1;
+            std::size_t iR = i + 1;
+            std::size_t jB = j - 1;
+            std::size_t jT = j + 1;
+
+            double du_dx = (u_h(j, iR) - u_h(j, iL)) * inv_2hx;
+            double dv_dy = (v_h(jT, i) - v_h(jB, i)) * inv_2hy;
+
+            rhs(j, i) = factor * (du_dx + dv_dy);
         }
     }
-    // for (size_t i = 0; i < cnt_xy; ++i) {
-    //     for (size_t j = 0; j + 1 < cnt_xy; ++j) {
-    //         double avg_ux = 0.5 * (layer_u_next[i][j].R_x() + layer_u_next[i][j+1].L_x());
-    //         double avg_vx = 0.5 * (layer_v_next[i][j].R_x() + layer_v_next[i][j+1].L_x());
-    //         layer_u_next[i][j].R_x() = layer_u_next[i][j+1].L_x() = avg_ux;
-    //         layer_v_next[i][j].R_x() = layer_v_next[i][j+1].L_x() = avg_vx;
-    //     }
-    // }
-    // for (size_t i = 0; i + 1 < cnt_xy; ++i) {
-    //     for (size_t j = 0; j < cnt_xy; ++j) {
-    //         double avg_uy = 0.5 * (layer_u_next[i][j].R_y() + layer_u_next[i+1][j].L_y());
-    //         double avg_vy = 0.5 * (layer_v_next[i][j].R_y() + layer_v_next[i+1][j].L_y());
-    //         layer_u_next[i][j].R_y() = layer_u_next[i+1][j].L_y() = avg_uy;
-    //         layer_v_next[i][j].R_y() = layer_v_next[i+1][j].L_y() = avg_vy;
-    //     }
-    // }
-    if(!isGridSymmetric(layer_u_next, SymmetryMode::CONSERVATIVE, 1e-7)) {
-        std::cout << "layer_u_next is not symmetric at the beginning computeIIPhase()" << std::endl;
-    }
-    if(!isGridSymmetric(layer_v_next, SymmetryMode::CONSERVATIVE, 1e-7)) {
-        std::cout << "layer_v_next is not symmetric at the beginning computeIIPhase()" << std::endl;
-    }
-    if(!checkCells(layer_u_next))
-        std::cout << "layer_u_next cells wrong at the beginning of computeIIPhase()" << std::endl;
-    if(!checkCells(layer_v_next))
-        std::cout << "layer_v_next cells wrong at the beginning of computeIIPhase()" << std::endl;
-    
-    /*
-        Корректировка потоковых значений
-    */
-    // #pragma omp parallel for collapse(2)
-    for (size_t i_y = 0; i_y < cnt_xy; i_y++) {
-        for (size_t i_x = 0; i_x < cnt_xy; i_x++) {
-            // Лямбда для обработки направления
-            auto correct_direction = [&](bool is_x_dir) {
-                // Получение ссылок на компоненты
-                auto& u_cur_face_L  = is_x_dir ? layer_u_current[i_y][i_x].L_x() : layer_u_current[i_y][i_x].L_y();
-                auto& u_cur_face_R  = is_x_dir ? layer_u_current[i_y][i_x].R_x() : layer_u_current[i_y][i_x].R_y();
-                auto& u_next_face_L = is_x_dir ? layer_u_next[i_y][i_x].L_x()    : layer_u_next[i_y][i_x].L_y();
-                auto& u_next_face_R = is_x_dir ? layer_u_next[i_y][i_x].R_x()    : layer_u_next[i_y][i_x].R_y();
-                auto& v_cur_face_L  = is_x_dir ? layer_v_current[i_y][i_x].L_x() : layer_v_current[i_y][i_x].L_y();
-                auto& v_cur_face_R  = is_x_dir ? layer_v_current[i_y][i_x].R_x() : layer_v_current[i_y][i_x].R_y();
-                auto& v_next_face_L = is_x_dir ? layer_v_next[i_y][i_x].L_x()    : layer_v_next[i_y][i_x].L_y();
-                auto& v_next_face_R = is_x_dir ? layer_v_next[i_y][i_x].R_x()    : layer_v_next[i_y][i_x].R_y();
-
-                // Вычисление Q_UC и Q_VC
-                double Q_UC = (layer_u_half[i_y][i_x].C() - layer_u_current[i_y][i_x].C()) / h_t_2 +
-                            (u_cur_face_L + u_cur_face_R) / 2 * (u_cur_face_R - u_cur_face_L) / h_xy;
-                
-                double Q_VC = (layer_v_half[i_y][i_x].C() - layer_v_current[i_y][i_x].C()) / h_t_2 +
-                            (v_cur_face_L + v_cur_face_R) / 2 * (v_cur_face_R - v_cur_face_L) / h_xy;
-                
-                // Вычисление min/max значений
-                auto& u_cur_cell = layer_u_current[i_y][i_x];
-                auto& v_cur_cell = layer_v_current[i_y][i_x];
-                double u_center  = layer_u_half[i_y][i_x].C();
-                double v_center  = layer_v_half[i_y][i_x].C();
-                
-                double u_max = std::max({u_cur_cell.L_x(), u_cur_cell.R_x(), u_center,
-                                        u_cur_cell.L_y(), u_cur_cell.R_y()}) + h_t * Q_UC;
-                
-                double u_min = std::min({u_cur_cell.L_x(), u_cur_cell.R_x(), u_center,
-                                        u_cur_cell.L_y(), u_cur_cell.R_y()}) + h_t * Q_UC;
-                
-                double v_max = std::max({v_cur_cell.L_x(), v_cur_cell.R_x(), v_center,
-                                        v_cur_cell.L_y(), v_cur_cell.R_y()}) + h_t * Q_VC;
-                
-                double v_min = std::min({v_cur_cell.L_x(), v_cur_cell.R_x(), v_center,
-                                        v_cur_cell.L_y(), v_cur_cell.R_y()}) + h_t * Q_VC;
-                
-                // Лямбда для корректировки значений
-                auto clamp_value = [](double& value, double vmin, double vmax) {
-                    if (value < vmin) value = vmin;
-                    else if (value > vmax) value = vmax;
-                };
-                
-                // Корректировка компонент u
-                clamp_value(u_next_face_L, u_min, u_max);
-                clamp_value(u_next_face_R, u_min, u_max);
-                
-                // Корректировка компонент v
-                clamp_value(v_next_face_L, v_min, v_max);
-                clamp_value(v_next_face_R, v_min, v_max);
-            };
-            
-            // Обработка X и Y направлений
-            correct_direction(true);  // X-direction
-            correct_direction(false); // Y-direction
-        }
-    }
-    if(!isGridSymmetric(layer_u_next, SymmetryMode::CONSERVATIVE, 1e-7)) {
-        std::cout << "layer_u_next is not symmetric after correction in computeIIPhase()" << std::endl;
-    }
-    if(!isGridSymmetric(layer_v_next, SymmetryMode::CONSERVATIVE, 1e-7)) {
-        std::cout << "layer_v_next is not symmetric after correction in computeIIPhase()" << std::endl;
-    }
-    if(!checkCells(layer_u_next))
-        std::cout << "layer_u_next cells wrong after correction in computeIIPhase()" << std::endl;
-    if(!checkCells(layer_v_next))
-        std::cout << "layer_v_next cells wrong after correction in computeIIPhase()" << std::endl;
-
-    /*
-        Дивергенизация
-    */
-
-    std::vector<Side<double>> RHS(cnt_xy, Side<double>(cnt_xy));        // Правая часть СЛАУ на давление
-    
-    // Заполнение точек правой части
-    for (size_t i_y = 0; i_y < cnt_xy; i_y++) {
-        for (size_t i_x = 0; i_x < cnt_xy; i_x++) {
-            RHS[i_y][i_x].C() = 
-            (
-                (layer_u_next[i_y][i_x].R_x() - layer_u_next[i_y][i_x].L_x()) / (2 * h_xy) +
-                (layer_v_next[i_y][i_x].R_y() - layer_v_next[i_y][i_x].L_y()) / (2 * h_xy)
-            );
-        }
-    }
-    
-    const double h_inv = 1.0 / (2.0 * h_xy);
-
-    // #pragma omp parallel for collapse(2)
-    for (size_t i_y = 0; i_y < cnt_xy; i_y++) {
-        for (size_t i_x = 0; i_x < cnt_xy; i_x++) {
-            size_t left   = (i_x == 0)        ? cnt_xy-1 : i_x-1;
-            size_t right  = (i_x == cnt_xy-1) ? 0        : i_x+1;
-            size_t bottom = (i_y == 0)        ? cnt_xy-1 : i_y-1;
-            size_t top    = (i_y == cnt_xy-1) ? 0        : i_y+1;
-
-            double du_dx = (layer_u_next[i_y][right].C() - layer_u_next[i_y][left].C());
-            double dv_dy = (layer_v_next[top][i_x].C() - layer_v_next[bottom][i_x].C());
-
-            RHS[i_y][i_x].C() = h_inv * (du_dx + dv_dy);
-        }
-    }
-    //
-    // Поиск консервативного давления методом Гаусса-Зейделя
-    //
-
-    // Подготовка коэффициентов для пятидиагональной матрицы
-    std::vector<Side<double>> coeff(cnt_xy, Side<double>(cnt_xy));
-    const double h2_inv = 1.0 / (h_xy * h_xy);
-
-    // #pragma omp parallel for collapse(2)
-    for (size_t i_y = 0; i_y < cnt_xy; i_y++) {
-        for (size_t i_x = 0; i_x < cnt_xy; i_x++) {
-            coeff[i_y][i_x].L_x() = h2_inv;
-            coeff[i_y][i_x].R_x() = h2_inv;
-            coeff[i_y][i_x].C()   = -4.0 * h2_inv;
-            coeff[i_y][i_x].L_y() = h2_inv;
-            coeff[i_y][i_x].R_y() = h2_inv;
-        }
-    }
-
-    // Поиск консервативных значений давления
-    conjugateGradient(coeff, layer_p_cons, RHS);
-    if(!isGridSymmetric(layer_p_cons, SymmetryMode::CONSERVATIVE, 1e-7)) {
-        std::cout << "layer_p_cons is not symmetric in computeIIPhase()" << std::endl;
-    }
-    if(!checkCells(layer_p_cons))
-        std::cout << "layer_p_cons cells wrong in computeIIPhase()" << std::endl;
-
-
-    //
-    // Поиск окончательных потоковых значений на новом слое
-    //
-
-    // Лямбда-функции для вычисления градиентов давления
-    auto grad_x_left = [&](size_t i, size_t j) -> double {
-        size_t left = (j == 0) ? cnt_xy-1 : j-1;
-        return (layer_p_cons[i][j].C() - layer_p_cons[i][left].C()) / h_xy;
-    };
-
-    auto grad_x_right = [&](size_t i, size_t j) -> double {
-        size_t right = (j == cnt_xy-1) ? 0 : j+1;
-        return (layer_p_cons[i][right].C() - layer_p_cons[i][j].C()) / h_xy;
-    };
-
-    auto grad_y_bottom = [&](size_t i, size_t j) -> double {
-        size_t bottom = (i == 0) ? cnt_xy-1 : i-1;
-        return (layer_p_cons[i][j].C() - layer_p_cons[bottom][j].C()) / h_xy;
-    };
-
-    auto grad_y_top = [&](size_t i, size_t j) -> double {
-        size_t top = (i == cnt_xy-1) ? 0 : i+1;
-        return (layer_p_cons[top][j].C() - layer_p_cons[i][j].C()) / h_xy;
-    };
-
-    // Коррекция скоростей с учетом градиента давления
-    auto correct_velocity = [&](auto& vel_next, size_t i, size_t j) {
-        vel_next[i][j].L_x() -= grad_x_left(i, j);
-        vel_next[i][j].R_x() -= grad_x_right(i, j);
-        vel_next[i][j].L_y() -= grad_y_bottom(i, j);
-        vel_next[i][j].R_y() -= grad_y_top(i, j);
-    };
-
-    // #pragma omp parallel for collapse(2)
-    for (size_t i_y = 0; i_y < cnt_xy; i_y++) {
-        for (size_t i_x = 0; i_x < cnt_xy; i_x++) {
-            correct_velocity(layer_u_next, i_y, i_x);
-            correct_velocity(layer_v_next, i_y, i_x);
-        }
-    }
-    if(!isGridSymmetric(layer_u_next, SymmetryMode::CONSERVATIVE, 1e-7)) {
-        std::cout << "layer_u_next is not symmetric at the end of computeIIPhase()" << std::endl;
-    }
-    if(!isGridSymmetric(layer_v_next, SymmetryMode::CONSERVATIVE, 1e-7)) {
-        std::cout << "layer_v_next is not symmetric at the end of computeIIPhase()" << std::endl;
-    }
-    if(!checkCells(layer_u_next))
-        std::cout << "layer_u_next cells wrong at the end of computeIIPhase()" << std::endl;
-    if(!checkCells(layer_v_next))
-        std::cout << "layer_v_next cells wrong at the end of computeIIPhase()" << std::endl;
 }
 
+// =======================
+//   RHS ДЛЯ УРАВНЕНИЯ НА ДАВЛЕНИЕ: ФАЗА III
+// =======================
 
+void Cabaret::build_poisson_rhs_phase3()
+{
+    // Аналогично Phase1, но на поле u_np1/v_np1
+    double inv_2hx = 1.0 / (2.0 * hx_);
+    double inv_2hy = 1.0 / (2.0 * hy_);
+    double factor  = -rho0_ / std::max(tau_, 1e-12);
 
-void Cabaret::computeIIIPhase () {
-    /*
-        Вычисление промежуточных значений в центре
-    */
-    // #pragma omp parallel for collapse(2)
-    for (size_t i_y = 0; i_y < cnt_xy; i_y++) {
-        for (size_t i_x = 0; i_x < cnt_xy; i_x++) {
-            layer_u_next[i_y][i_x].C() = layer_u_current[i_y][i_x].C() - h_t_2 * (
-            (
-                layer_u_current[i_y][i_x].R_x() * layer_u_current[i_y][i_x].R_x() -
-                layer_u_current[i_y][i_x].L_x() * layer_u_current[i_y][i_x].L_x()
-            ) / h_xy +
-            (
-                layer_u_current[i_y][i_x].R_y() * layer_v_current[i_y][i_x].R_y() -
-                layer_u_current[i_y][i_x].L_y() * layer_v_current[i_y][i_x].L_y()
-            ) / h_xy);
+    auto &rhs  = rhs_.data();
+    auto &u_p1 = u_np1_.data();
+    auto &v_p1 = v_np1_.data();
 
-            layer_v_next[i_y][i_x].C() = layer_v_current[i_y][i_x].C() - h_t_2 * (
-            (
-                layer_u_current[i_y][i_x].R_x() * layer_v_current[i_y][i_x].R_x() -
-                layer_u_current[i_y][i_x].L_x() * layer_v_current[i_y][i_x].L_x()
-            ) / h_xy +
-            (
-                layer_v_current[i_y][i_x].R_y() * layer_v_current[i_y][i_x].R_y() -
-                layer_v_current[i_y][i_x].L_y() * layer_v_current[i_y][i_x].L_y()
-            ) / h_xy);
-        }
-    }
-    if(!isGridSymmetric(layer_u_next, SymmetryMode::CONSERVATIVE, 1e-7)) {
-        std::cout << "layer_u_next is not symmetric in computeIIIPhase() at the beginning" << std::endl;
-    }
-    if(!checkCells(layer_u_half))
-        std::cout << "layer_u_half cells wrong in computeIIIPhase()" << std::endl;
-    if(!checkCells(layer_v_half))
-        std::cout << "layer_v_half cells wrong in computeIIIPhase()" << std::endl;
+    for (std::size_t j = 0; j < ny_cells_; ++j) {
+        for (std::size_t i = 0; i < nx_cells_; ++i) {
 
+            bool left_edge   = (i == 0);
+            bool right_edge  = (i == nx_cells_ - 1);
+            bool bottom_edge = (j == 0);
+            bool top_edge    = (j == ny_cells_ - 1);
 
-    /*
-        Поиск давления
-    */
-
-    //
-    // Поиск правой части
-    //
-
-    std::vector<Side<double>> RHS(cnt_xy, Side<double>(cnt_xy));        // Правая часть СЛАУ на давление
-
-    const double factor = -1.0 / (h_t * h_xy);
-    // #pragma omp parallel for collapse(2)
-    for (size_t i_y = 0; i_y < cnt_xy; i_y++) {
-        for (size_t i_x = 0; i_x < cnt_xy; i_x++) {
-            /// Производная по x (компонента u)
-            double du;
-            if (mode == PERIODIC)
-                if (i_x == 0)                       du = layer_u_next[i_y][1].C() - layer_u_next[i_y][cnt_xy-1].C();    // Левая граница
-                else if (i_x == cnt_xy-1)           du = layer_u_next[i_y][0].C() - layer_u_next[i_y][cnt_xy-2].C();    // Правая граница
-                else                                du = layer_u_next[i_y][i_x+1].C() - layer_u_next[i_y][i_x-1].C();   // Внутренние точки
-
-            else
-                if (i_x == 0)                       du = layer_u_next[i_y][1].C();                                      // Левая граница
-                else if (i_x == cnt_xy - 1)         du = layer_u_next[i_y][cnt_xy-2].C();                               // Правая граница
-                else                                du = layer_u_next[i_y][i_x+1].C() - layer_u_next[i_y][i_x-1].C();   // Внутренние точки
-
-            // Производная по y (компонента v)
-            double dv;
-            if (mode == PERIODIC) 
-                if (i_y == 0)                       dv = layer_v_next[1][i_x].C() - layer_v_next[cnt_xy-1][i_x].C();    // Нижняя граница
-                else if (i_y == cnt_xy-1)           dv = layer_v_next[0][i_x].C() - layer_v_next[cnt_xy-2][i_x].C();    // Верхняя граница
-                else                                dv = layer_v_next[i_y+1][i_x].C() - layer_v_next[i_y-1][i_x].C();   // Внутренние точки
-
-            else
-                if (i_y == 0)                       dv = layer_v_next[1][i_x].C();                                      // Нижняя граница
-                else if (i_y == cnt_xy - 1)         dv = layer_v_next[cnt_xy-1][i_x].C();                               // Верхняя граница
-                else                                dv = layer_v_next[i_y+1][i_x].C() - layer_v_next[i_y-1][i_x].C();   // Внутренние точки
-
-            RHS[i_y][i_x].C() = factor * (du + dv);
-        }
-    }
-    
-    //
-    // Поиск консервативного давления методом Гаусса-Зейделя
-    //
-
-    // Подготовка коэффициентов для пятидиагональной матрицы
-    std::vector<Side<double>> coeff(cnt_xy, Side<double>(cnt_xy));
-    const double h2_inv = 1.0 / (h_xy * h_xy);
-
-    // #pragma omp parallel for collapse(2)
-    for (size_t i_y = 0; i_y < cnt_xy; i_y++) {
-        for (size_t i_x = 0; i_x < cnt_xy; i_x++) {
-            coeff[i_y][i_x].L_x() = h2_inv;
-            coeff[i_y][i_x].R_x() = h2_inv;
-            coeff[i_y][i_x].C()   = -4.0 * h2_inv;
-            coeff[i_y][i_x].L_y() = h2_inv;
-            coeff[i_y][i_x].R_y() = h2_inv;
-        }
-    }
-
-    // Поиск консервативных значений давления
-    conjugateGradient(coeff, layer_p_cons, RHS);
-    if(!checkCells(layer_p_cons))
-        std::cout << "layer_p_cons cells wrong in computeIIIPhase()" << std::endl;
-
-    //
-    // Поиск потоковых значений давления
-    //
-    auto avg4 = [&](int i1, int j1, int i2, int j2, int i3, int j3, int i4, int j4) {
-        double sum = 0.0;
-        int count = 0;
-
-        auto add = [&](int i, int j) {
-            // Если периодические границы
-            if (mode == border_mode::PERIODIC) {
-                i = (i + cnt_xy) % cnt_xy;
-                j = (j + cnt_xy) % cnt_xy;
-                sum += layer_p_cons[i][j].C();
-                count++;
+            if (left_edge || right_edge || bottom_edge || top_edge) {
+                rhs(j, i) = 0.0;
+                continue;
             }
-            // Если статические
-            else {
-                if (i >= 0 && i < static_cast<int>(cnt_xy) && j >= 0 && j < static_cast<int>(cnt_xy)) {
-                    sum += layer_p_cons[i][j].C();
-                    count++;
+
+            std::size_t iL = i - 1;
+            std::size_t iR = i + 1;
+            std::size_t jB = j - 1;
+            std::size_t jT = j + 1;
+
+            double du_dx = (u_p1(j, iR) - u_p1(j, iL)) * inv_2hx;
+            double dv_dy = (v_p1(jT, i) - v_p1(jB, i)) * inv_2hy;
+
+            rhs(j, i) = factor * (du_dx + dv_dy);
+        }
+    }
+}
+
+// =======================
+//   ФАЗА ДАВЛЕНИЯ ПО ЦЕНТРАМ
+// =======================
+
+void Cabaret::pressure_phase_on_centers(ScalarVar &u_center, ScalarVar &v_center)
+{
+    const std::size_t nx = nx_cells_;
+    const std::size_t ny = ny_cells_;
+
+    auto &u_cc = u_center.data();
+    auto &v_cc = v_center.data();
+
+    auto &p_cc = p_cons_.data();
+    auto &rhs  = rhs_.data();
+
+    auto &p_fx = p_fx_.data();
+    auto &p_fy = p_fy_.data();
+
+    const double h_xy    = std::min(hx_, hy_);
+    const double dt      = tau_;
+    const double dt_half = 0.5 * dt;
+    const double inv_2hx = 1.0 / (2.0 * hx_);
+    const double inv_2hy = 1.0 / (2.0 * hy_);
+    const double inv_rho = 1.0 / rho0_;
+
+    // ===== 1. RHS для давления из div u_center, v_center =====
+    for (std::size_t j = 0; j < ny; ++j) {
+        for (std::size_t i = 0; i < nx; ++i) {
+
+            bool is_left   = (i == 0);
+            bool is_right  = (i == nx - 1);
+            bool is_bottom = (j == 0);
+            bool is_top    = (j == ny - 1);
+
+            if (is_left || is_right || is_bottom || is_top) {
+                rhs(j, i) = 0.0;
+                continue;
+            }
+
+            std::size_t iL = i - 1;
+            std::size_t iR = i + 1;
+            std::size_t jB = j - 1;
+            std::size_t jT = j + 1;
+
+            double du_dx = (u_cc(j, iR) - u_cc(j, iL)) * inv_2hx;
+            double dv_dy = (v_cc(jT, i) - v_cc(jB, i)) * inv_2hy;
+
+            rhs(j, i) = -rho0_ * (du_dx + dv_dy) / std::max(dt, 1e-12);
+        }
+    }
+
+    // ===== 2. Решаем Пуассон: A * p_cons_ = rhs =====
+    for (std::size_t j = 0; j < ny; ++j)
+        for (std::size_t i = 0; i < nx; ++i)
+            p_cc(j,i) = 0.0;
+
+    conjugateGradient(A_, p_cons_, rhs_, nx_cells_, ny_cells_);
+
+    // ===== 3. Строим p_fx_, p_fy_ (avg1/avg2/avg4) =====
+    border_mode mode =
+        (left_mode_   == border_mode::PERIODIC &&
+         right_mode_  == border_mode::PERIODIC &&
+         bottom_mode_ == border_mode::PERIODIC &&
+         top_mode_    == border_mode::PERIODIC)
+        ? border_mode::PERIODIC
+        : border_mode::STATIC;
+
+    auto avg4 = [&](int i1, int j1,
+                    int i2, int j2,
+                    int i3, int j3,
+                    int i4, int j4) -> double
+    {
+        double sum = 0.0;
+        int cnt = 0;
+
+        auto add = [&](int ii, int jj) {
+            if (mode == border_mode::PERIODIC) {
+                int nyi = static_cast<int>(ny);
+                int nxi = static_cast<int>(nx);
+                ii = (ii % nyi + nyi) % nyi;
+                jj = (jj % nxi + nxi) % nxi;
+                sum += p_cc(ii, jj);
+                ++cnt;
+            } else {
+                if (ii >= 0 && ii < static_cast<int>(ny) &&
+                    jj >= 0 && jj < static_cast<int>(nx)) {
+                    sum += p_cc(ii, jj);
+                    ++cnt;
                 }
             }
         };
 
-        add(i1, j1); add(i2, j2); add(i3, j3); add(i4, j4);
-        return count ? sum / count : 0.0;
+        if (i1 >= 0 && j1 >= 0) add(i1, j1);
+        if (i2 >= 0 && j2 >= 0) add(i2, j2);
+        if (i3 >= 0 && j3 >= 0) add(i3, j3);
+        if (i4 >= 0 && j4 >= 0) add(i4, j4);
+
+        return cnt ? sum / double(cnt) : 0.0;
     };
 
-    auto avg2 = [&](int i1, int j1, int i2, int j2) {
+    auto avg2 = [&](int i1, int j1,
+                    int i2, int j2) -> double {
         return avg4(i1, j1, i2, j2, -1, -1, -1, -1);
     };
 
-    auto avg1 = [&](int i, int j) {
+    auto avg1 = [&](int i, int j) -> double {
         return avg4(i, j, -1, -1, -1, -1, -1, -1);
     };
 
-    // Универсальная функция для всех точек сетки
-    auto set_pressure = [&](int i, int j) {
-        bool left_edge = (j == 0);
-        bool right_edge = (j == (int) cnt_xy - 1);
+    auto set_pressure = [&](int i, int j)
+    {
+        bool left_edge   = (j == 0);
+        bool right_edge  = (j == static_cast<int>(nx) - 1);
         bool bottom_edge = (i == 0);
-        bool top_edge = (i == (int) cnt_xy - 1);
-
-        // индексы соседей
-        int im1 = (mode == border_mode::PERIODIC) ? (i - 1 + cnt_xy) % cnt_xy : i - 1;
-        int ip1 = (mode == border_mode::PERIODIC) ? (i + 1) % cnt_xy : i + 1;
-        int jm1 = (mode == border_mode::PERIODIC) ? (j - 1 + cnt_xy) % cnt_xy : j - 1;
-        int jp1 = (mode == border_mode::PERIODIC) ? (j + 1) % cnt_xy : j + 1;
+        bool top_edge    = (i == static_cast<int>(ny) - 1);
 
         if (mode == border_mode::PERIODIC) {
-            // Периодическая версия
-            layer_p_stream[i][j].L_x() = avg4(im1, jm1, i, jm1, im1, j, i, j);
-            layer_p_stream[i][j].R_x() = avg4(im1, j, i, j, i, jp1, im1, jp1);
-            layer_p_stream[i][j].L_y() = avg4(i, jm1, ip1, jm1, ip1, j, i, j);
-            layer_p_stream[i][j].R_y() = avg4(i, j, ip1, j, ip1, jp1, i, jp1);
+            int nyi = static_cast<int>(ny);
+            int nxi = static_cast<int>(nx);
+            int im1 = (i - 1 + nyi) % nyi;
+            int ip1 = (i + 1) % nyi;
+            int jm1 = (j - 1 + nxi) % nxi;
+            int jp1 = (j + 1) % nxi;
+
+            p_fx(i, j)   = avg4(im1, jm1, i, jm1, im1, j, i, j);       // Lx
+            p_fx(i, j+1) = avg4(im1, j,   i, j,   i, jp1, im1, jp1);   // Rx
+            p_fy(i,   j) = avg4(i, jm1, ip1, jm1, ip1, j, i, j);       // Ly
+            p_fy(i+1, j) = avg4(i, j,   ip1, j,   ip1, jp1, i, jp1);   // Ry
         } else {
-            // Статическая версия
-            layer_p_stream[i][j].L_x() = left_edge ?
-                (bottom_edge || top_edge ? avg1(i, j) : avg2(i - 1, j, i, j)) :
-                avg4(i - 1, j - 1, i, j - 1, i - 1, j, i, j);
+            double Lx = left_edge
+                ? ((bottom_edge || top_edge) ? avg1(i, j) : avg2(i - 1, j, i, j))
+                :  avg4(i - 1, j - 1, i, j - 1, i - 1, j, i, j);
 
-            layer_p_stream[i][j].R_x() = right_edge ?
-                (bottom_edge || top_edge ? avg1(i, j) : avg2(i - 1, j, i, j)) :
-                avg4(i - 1, j, i, j, i - 1, j + 1, i, j + 1);
+            double Rx = right_edge
+                ? ((bottom_edge || top_edge) ? avg1(i, j) : avg2(i - 1, j, i, j))
+                :  avg4(i - 1, j, i, j, i - 1, j + 1, i, j + 1);
 
-            layer_p_stream[i][j].L_y() = bottom_edge ?
-                (left_edge || right_edge ? avg1(i, j) : avg2(i, j, i + 1, j)) :
-                avg4(i, j - 1, i + 1, j - 1, i, j, i + 1, j);
+            double Ly = bottom_edge
+                ? ((left_edge || right_edge) ? avg1(i, j) : avg2(i, j, i + 1, j))
+                :  avg4(i, j - 1, i + 1, j - 1, i, j, i + 1, j);
 
-            layer_p_stream[i][j].R_y() = top_edge ?
-                (left_edge || right_edge ? avg1(i, j) : avg2(i, j, i, j + 1)) :
-                avg4(i, j, i + 1, j, i, j + 1, i + 1, j + 1);
+            double Ry = top_edge
+                ? ((left_edge || right_edge) ? avg1(i, j) : avg2(i, j, i, j + 1))
+                :  avg4(i, j, i + 1, j, i, j + 1, i + 1, j + 1);
+
+            p_fx(i, j)   = Lx;
+            p_fx(i, j+1) = Rx;
+            p_fy(i,   j) = Ly;
+            p_fy(i+1, j) = Ry;
         }
     };
 
-    // Обработка всех точек сетки
-    // #pragma omp parallel for collapse(2)
-    for (int i = 0; i < static_cast<int>(cnt_xy); i++) {
-        for (int j = 0; j < static_cast<int>(cnt_xy); j++) {
+    for (int i = 0; i < static_cast<int>(ny); ++i)
+        for (int j = 0; j < static_cast<int>(nx); ++j)
             set_pressure(i, j);
-        }
-    }
-    if(!checkCells(layer_u_half))
-        std::cout << "layer_p_stream cells wrong in computeIPhase()" << std::endl;
-    
-    /*
-        Вычисление конечных консервативных значений на половинчатом временном слое
-    */
-    // #pragma omp parallel for collapse(2)
-    for (size_t i_y = 0; i_y < cnt_xy; i_y++) {
-        for (size_t i_x = 0; i_x < cnt_xy; i_x++) {
-            layer_u_half[i_y][i_x].C() = layer_u_half[i_y][i_x].C() - (h_t_2 / rho) * 
-            (
-                (layer_p_stream[i_y][i_x].R_x() + layer_p_stream[i_y][i_x].R_y()) -
-                (layer_p_stream[i_y][i_x].L_x() + layer_p_stream[i_y][i_x].L_y())
-            ) / (h_xy * 2);
 
-            layer_v_half[i_y][i_x].C() = layer_v_half[i_y][i_x].C() - (h_t_2 / rho) * 
-            (
-                (layer_p_stream[i_y][i_x].R_y() + layer_p_stream[i_y][i_x].L_y()) -
-                (layer_p_stream[i_y][i_x].R_x() + layer_p_stream[i_y][i_x].L_x())
-            ) / (h_xy * 2);
-        }
-    }
-    // reconcile_faces(layer_u_next, true, true);
-    // reconcile_faces(layer_v_next, true, true);
-    if(!checkCells(layer_u_half))
-        std::cout << "layer_u_half cells wrong in end of computeIIIPhase()" << std::endl;
-    if(!checkCells(layer_v_half))
-        std::cout << "layer_v_half cells wrong in end of computeIIIPhase()" << std::endl;
-}
+    // ===== 4. Коррекция переданных u_center,v_center потоковым давлением =====
+    for (std::size_t j = 0; j < ny; ++j) {
+        for (std::size_t i = 0; i < nx; ++i) {
+            double pLx = p_fx(j,   i);
+            double pRx = p_fx(j,   i+1);
+            double pLy = p_fy(j,   i);
+            double pRy = p_fy(j+1, i);
 
+            double corr_u = ((pRx + pRy) - (pLx + pLy)) / (2.0 * h_xy);
+            double corr_v = ((pRy + pLy) - (pRx + pLx)) / (2.0 * h_xy);
 
-
-double Cabaret::getH_xy() {
-    return h_xy;
-}
-
-double Cabaret::getH_t() {
-    return h_t;
-}
-
-std::vector<Side<double>>& Cabaret::getU() {
-    return layer_u_current;
-}
-
-std::vector<Side<double>>& Cabaret::getP() {
-    return layer_p_cons;
-}
-
-std::vector<Side<double>>& Cabaret::getV() {
-    return layer_v_current;
-}
-
-void Cabaret::computeTau() {
-    // Составление векторов центральных точек
-    std::vector<double> vec_u;
-    std::vector<double> vec_v;
-
-    for (size_t i_y = 0; i_y < cnt_xy; i_y++) {
-        for (size_t i_x = 0; i_x < cnt_xy; i_x++) {
-            double u_abs = std::abs(layer_u_current[i_y][i_x].C());
-            double v_abs = std::abs(layer_v_current[i_y][i_x].C());
-            if (u_abs < 1e-12) u_abs = 1e-12;
-            if (v_abs < 1e-12) v_abs = 1e-12;
-            vec_u.push_back(h_xy / u_abs);
-            vec_v.push_back(h_xy / v_abs);
-        }
-    }
-
-    auto min_u = std::min_element(vec_u.begin(), vec_u.end());
-    auto min_v = std::min_element(vec_v.begin(), vec_v.end());
-
-    auto min_u_1 = std::max(1e-2, *min_u);
-    auto min_v_1 = std::max(1e-2, *min_v);
-    
-    h_t = CFL * std::min(min_u_1, min_v_1);
-    h_t_2 = h_t / 2;
-    cur_t += h_t;
-
-    grid_t.push_back(cur_t);
-}
-
-std::vector<double>& Cabaret::getGridT() {
-    return grid_t;
-}
-
-void Cabaret::goToNextStep() {
-    layer_u_current.swap(layer_u_next);
-    layer_v_current.swap(layer_v_next);
-
-    zeroize(layer_u_half);
-    zeroize(layer_u_next);
-
-    zeroize(layer_v_half);
-    zeroize(layer_v_next);
-}
-
-void Cabaret::zeroize(std::vector<Side<double>>& data) {
-    // #pragma omp parallel for collapse(2)
-    for (size_t i_y = 0; i_y < cnt_xy; i_y++) {
-        for (size_t i_x = 0; i_x < cnt_xy; i_x++) {
-            auto& cell = data[i_y][i_x];
-            cell.L_x() = 0.0;
-            cell.R_x() = 0.0;
-            cell.L_y() = 0.0;
-            cell.R_y() = 0.0;
-            cell.C() = 0.0;
+            u_cc(j, i) -= dt_half * inv_rho * corr_u;
+            v_cc(j, i) -= dt_half * inv_rho * corr_v;
         }
     }
 }
 
+// =======================
+//   ПЕРВАЯ ФАЗА CABARET
+// =======================
 
-
-// Вспомогательные функции для метода сопряженных градиентов
-void Cabaret::matrixVectorProduct(std::vector<Side<double>>& coeff, std::vector<Side<double>>& x, std::vector<Side<double>>& result) {
-    // Обнуляем результат
-    zeroize(result);
-    
-    for (size_t i_y = 0; i_y < cnt_xy; i_y++) {
-        for (size_t i_x = 0; i_x < cnt_xy; i_x++) {
-            // Определение индексов соседей с учётом периодичности
-            size_t left_x   = (i_x == 0)        ? cnt_xy - 1 : i_x - 1;
-            size_t right_x  = (i_x == cnt_xy-1) ? 0          : i_x + 1;
-            size_t bottom_y = (i_y == 0)        ? cnt_xy - 1 : i_y - 1;
-            size_t top_y    = (i_y == cnt_xy-1) ? 0          : i_y + 1;
-            
-            // Вычисление произведения матрицы на вектор для ячейки (i_y, i_x)
-            result[i_y][i_x].C() = 
-                coeff[i_y][i_x].C()   * x[i_y][i_x].C() +
-                coeff[i_y][i_x].L_x() * x[i_y][left_x].C() +
-                coeff[i_y][i_x].R_x() * x[i_y][right_x].C() +
-                coeff[i_y][i_x].L_y() * x[bottom_y][i_x].C() +
-                coeff[i_y][i_x].R_y() * x[top_y][i_x].C();
-        }
-    }
-}
-
-
-
-double Cabaret::dotProduct(const std::vector<Side<double>>& a, const std::vector<Side<double>>& b) {
-    double result = 0.0;
-    for (size_t i = 0; i < cnt_xy; i++) {
-        for (size_t j = 0; j < cnt_xy; j++) {
-            result += a[i][j].C() * b[i][j].C();
-        }
-    }
-    return result;
-}
-
-
-
-double Cabaret::norm(const std::vector<Side<double>>& a) {
-    return std::sqrt(dotProduct(a, a));
-}
-
-template<typename Layer>
-void Cabaret::reconcile_faces(Layer& layer, bool periodic_x /*= false*/, bool periodic_y /*= false*/)
+void Cabaret::computeIPhase()
 {
-    // --- vertical faces (x direction) ---
-    // для каждой строки i: копируем R_x(i,j) -> L_x(i, j+1)
-    for (size_t i = 0; i < cnt_xy; ++i)
-        for (size_t j = 0; j < cnt_xy; ++j)
-        {
-            size_t j_to = j + 1;
-            if (j_to >= cnt_xy)
-            {
-                if (!periodic_x) break;         // за пределами сетки, и периодичность отключена -> ничего не делаем
-                j_to = 0;                       // периодическая обёртка
+    const std::size_t nx = nx_cells_;
+    const std::size_t ny = ny_cells_;
+
+    auto &u_cur_cc   = u_n_.data();     // u^n
+    auto &v_cur_cc   = v_n_.data();
+    auto &u_half_cc  = u_half_.data();  // u^{n+1/2}
+    auto &v_half_cc  = v_half_.data();
+
+    auto &u_fx = u_fx_.data();
+    auto &v_fx = v_fx_.data();
+    auto &u_fy = u_fy_.data();
+    auto &v_fy = v_fy_.data();
+
+    const double h_xy    = std::min(hx_, hy_);
+    const double dt      = tau_;
+    const double dt_half = 0.5 * dt;
+
+    // ===== 1. Конвективный полушаг в центрах (как раньше) =====
+    for (std::size_t j = 0; j < ny; ++j) {
+        for (std::size_t i = 0; i < nx; ++i) {
+
+            double uC = u_cur_cc(j, i);
+            double vC = v_cur_cc(j, i);
+
+            double uLx = u_fx(j, i);
+            double uRx = u_fx(j, i+1);
+            double vLx = v_fx(j, i);
+            double vRx = v_fx(j, i+1);
+
+            double uLy = u_fy(j,   i);
+            double uRy = u_fy(j+1, i);
+            double vLy = v_fy(j,   i);
+            double vRy = v_fy(j+1, i);
+
+            u_half_cc(j, i) = uC - dt_half / h_xy * (
+                  (uRx * uRx - uLx * uLx)
+                + (uRy * vRy - uLy * vLy)
+            );
+
+            v_half_cc(j, i) = vC - dt_half / h_xy * (
+                  (uRx * vRx - uLx * vLx)
+                + (vRy * vRy - vLy * vLy)
+            );
+        }
+    }
+
+    // ===== 2. Давленная часть: одна и та же для I и III фаз =====
+    pressure_phase_on_centers(u_half_, v_half_);
+
+    // На выходе:
+    //  u_half_, v_half_ — u^{n+1/2} в центрах (после давления),
+    //  p_cons_          — давление фазы I,
+    //  p_fx_, p_fy_     — потоковое давление на гранях.
+}
+
+// =======================
+//   ВТОРАЯ ФАЗА CABARET
+// =======================
+
+void Cabaret::computeIIPhase()
+{
+    const std::size_t nx = nx_cells_;
+    const std::size_t ny = ny_cells_;
+
+    auto &u_cur_cc  = u_n_.data();      // u^n
+    auto &v_cur_cc  = v_n_.data();
+    auto &u_half_cc = u_half_.data();   // u^{n+1/2}
+    auto &v_half_cc = v_half_.data();
+    auto &u_next_cc = u_np1_.data();    // u^{n+1}
+    auto &v_next_cc = v_np1_.data();
+
+    auto &u_fx      = u_fx_.data();
+    auto &v_fx      = v_fx_.data();
+    auto &u_fy      = u_fy_.data();
+    auto &v_fy      = v_fy_.data();
+
+    auto &u_fx_prev = u_fx_prev_.data();
+    auto &v_fx_prev = v_fx_prev_.data();
+    auto &u_fy_prev = u_fy_prev_.data();
+    auto &v_fy_prev = v_fy_prev_.data();
+
+    auto &p_cc      = p_cons_.data();
+    auto &rhs       = rhs_.data();
+
+    const double dt       = tau_;
+    const double dt_half  = 0.5 * dt;
+    const double h_xy     = std::min(hx_, hy_);
+    const double inv_hx   = 1.0 / hx_;
+    const double inv_hy   = 1.0 / hy_;
+    const double inv_rho  = 1.0 / rho0_;
+    const double eps      = 1e-9;
+
+    auto wrap_i = [&](int i) -> int {
+        if (left_mode_ == border_mode::PERIODIC &&
+            right_mode_ == border_mode::PERIODIC) {
+            int n = static_cast<int>(nx);
+            i %= n;
+            if (i < 0) i += n;
+            return i;
+        }
+        if (i < 0) return 0;
+        if (i >= static_cast<int>(nx)) return static_cast<int>(nx - 1);
+        return i;
+    };
+
+    auto wrap_j = [&](int j) -> int {
+        if (bottom_mode_ == border_mode::PERIODIC &&
+            top_mode_    == border_mode::PERIODIC) {
+            int n = static_cast<int>(ny);
+            j %= n;
+            if (j < 0) j += n;
+            return j;
+        }
+        if (j < 0) return 0;
+        if (j >= static_cast<int>(ny)) return static_cast<int>(ny - 1);
+        return j;
+    };
+
+    auto same_sign = [&](double a, double b) {
+        return (a > 0.0 && b > 0.0) || (a < 0.0 && b < 0.0);
+    };
+
+    auto clamp_value = [](double &val, double vmin, double vmax) {
+        if (val < vmin) val = vmin;
+        else if (val > vmax) val = vmax;
+    };
+
+    // =========================
+    // 1. Переносим центровые скорости на новый слой
+    // =========================
+    for (std::size_t j = 0; j < ny; ++j)
+        for (std::size_t i = 0; i < nx; ++i) {
+            u_next_cc(j,i) = u_half_cc(j,i);
+            v_next_cc(j,i) = v_half_cc(j,i);
+        }
+
+    // =========================
+    // 2. Реконструкция потоков на гранях (используем *_prev_)
+    // =========================
+
+    // FaceX: (j, i_face), между (j, i_face-1) и (j, i_face)
+    for (std::size_t j = 0; j < ny; ++j) {
+        int jj = static_cast<int>(j);
+        for (std::size_t i_face = 0; i_face < nx + 1; ++i_face) {
+            int ifc = static_cast<int>(i_face);
+            int iL  = wrap_i(ifc - 1);
+            int iR  = wrap_i(ifc);
+
+            double uL = u_half_cc(jj, iL);
+            double uR = u_half_cc(jj, iR);
+            double vL = v_half_cc(jj, iL);
+            double vR = v_half_cc(jj, iR);
+
+            double u_old = u_fx_prev(j, i_face);
+            double v_old = v_fx_prev(j, i_face);
+
+            double u_new, v_new;
+
+            if (same_sign(uL, uR) && std::abs(uL) > eps && std::abs(uR) > eps) {
+                if (uL > 0.0) {
+                    u_new = 2.0 * uL - u_old;
+                    v_new = 2.0 * vL - v_old;
+                } else {
+                    u_new = 2.0 * uR - u_old;
+                    v_new = 2.0 * vR - v_old;
+                }
+            } else {
+                u_new = 0.5 * (uL + uR);
+                v_new = 0.5 * (vL + vR);
             }
-            auto val = layer[i][j].R_x();
-            layer[i][j_to].L_x() = val;
+
+            u_fx(j, i_face) = u_new;
+            v_fx(j, i_face) = v_new;
+        }
+    }
+
+    // FaceY: (j_face, i), между (j_face-1, i) и (j_face, i)
+    for (std::size_t j_face = 0; j_face < ny + 1; ++j_face) {
+        int jf = static_cast<int>(j_face);
+        for (std::size_t i = 0; i < nx; ++i) {
+            int ii = static_cast<int>(i);
+            int jB = wrap_j(jf - 1);
+            int jT = wrap_j(jf);
+
+            double uB = u_half_cc(jB, ii);
+            double uT = u_half_cc(jT, ii);
+            double vB = v_half_cc(jB, ii);
+            double vT = v_half_cc(jT, ii);
+
+            double u_old = u_fy_prev(j_face, i);
+            double v_old = v_fy_prev(j_face, i);
+
+            double u_new, v_new;
+
+            if (same_sign(vB, vT) && std::abs(vB) > eps && std::abs(vT) > eps) {
+                if (vB > 0.0) {
+                    u_new = 2.0 * uB - u_old;
+                    v_new = 2.0 * vB - v_old;
+                } else {
+                    u_new = 2.0 * uT - u_old;
+                    v_new = 2.0 * vT - v_old;
+                }
+            } else {
+                u_new = 0.5 * (uB + uT);
+                v_new = 0.5 * (vB + vT);
+            }
+
+            u_fy(j_face, i) = u_new;
+            v_fy(j_face, i) = v_new;
+        }
+    }
+
+    // =========================
+    // 2.2. Лимитеры Q_UC / Q_VC и clamp вокруг каждой ячейки
+    // =========================
+
+    for (std::size_t j = 0; j < ny; ++j) {
+        int jj = static_cast<int>(j);
+        for (std::size_t i = 0; i < nx; ++i) {
+            int ii = static_cast<int>(i);
+
+            // старые face-значения вокруг ячейки
+            double uL_old = u_fx_prev(j, i);
+            double uR_old = u_fx_prev(j, i+1);
+            double vL_old = v_fx_prev(j, i);
+            double vR_old = v_fx_prev(j, i+1);
+
+            double uB_old = u_fy_prev(j,   i);
+            double uT_old = u_fy_prev(j+1, i);
+            double vB_old = v_fy_prev(j,   i);
+            double vT_old = v_fy_prev(j+1, i);
+
+            double u_center_half = u_half_cc(jj, ii);
+            double v_center_half = v_half_cc(jj, ii);
+            double u_center_cur  = u_cur_cc(jj, ii);
+            double v_center_cur  = v_cur_cc(jj, ii);
+
+            double Q_UC = (u_center_half - u_center_cur) / dt_half
+                        + 0.5 * (uL_old + uR_old) * (uR_old - uL_old) / h_xy;
+
+            double Q_VC = (v_center_half - v_center_cur) / dt_half
+                        + 0.5 * (vL_old + vR_old) * (vR_old - vL_old) / h_xy;
+
+            double u_max = std::max({
+                                u_center_cur,
+                                u_center_half,
+                                uL_old, uR_old,
+                                uB_old, uT_old
+                            }) + dt * Q_UC;
+
+            double u_min = std::min({
+                                u_center_cur,
+                                u_center_half,
+                                uL_old, uR_old,
+                                uB_old, uT_old
+                            }) + dt * Q_UC;
+
+            double v_max = std::max({
+                                v_center_cur,
+                                v_center_half,
+                                vL_old, vR_old,
+                                vB_old, vT_old
+                            }) + dt * Q_VC;
+
+            double v_min = std::min({
+                                v_center_cur,
+                                v_center_half,
+                                vL_old, vR_old,
+                                vB_old, vT_old
+                            }) + dt * Q_VC;
+
+            // ограничиваем новые face-значения вокруг ячейки (j,i)
+            // X-faces
+            clamp_value(u_fx(j, i),   u_min, u_max);
+            clamp_value(u_fx(j, i+1), u_min, u_max);
+            clamp_value(v_fx(j, i),   v_min, v_max);
+            clamp_value(v_fx(j, i+1), v_min, v_max);
+
+            // Y-faces
+            clamp_value(u_fy(j,   i), u_min, u_max);
+            clamp_value(u_fy(j+1, i), u_min, u_max);
+            clamp_value(v_fy(j,   i), v_min, v_max);
+            clamp_value(v_fy(j+1, i), v_min, v_max);
+        }
+    }
+
+    // =========================
+    // 3. RHS для давления из дивергенции ПОТОКОВ
+    // =========================
+
+    for (std::size_t j = 0; j < ny; ++j) {
+        for (std::size_t i = 0; i < nx; ++i) {
+            double uR = u_fx(j, i+1);
+            double uL = u_fx(j, i);
+            double vT = v_fy(j+1, i);
+            double vB = v_fy(j,   i);
+
+            double div = (uR - uL) * inv_hx + (vT - vB) * inv_hy;
+            rhs(j, i) = -rho0_ * div / std::max(dt, 1e-12);
+        }
+    }
+
+    // =========================
+    // 4. Решаем Пуассон
+    // =========================
+
+    for (std::size_t j = 0; j < ny; ++j)
+        for (std::size_t i = 0; i < nx; ++i)
+            p_cc(j,i) = 0.0;
+
+    conjugateGradient(A_, p_cons_, rhs_, nx_cells_, ny_cells_);
+
+    // =========================
+    // 5. Коррекция потоков на гранях через центровое давление
+    // =========================
+
+    // u на FaceX: u(i,j+1/2) -= dt/rho * dp/dx|face
+    for (std::size_t j = 0; j < ny; ++j) {
+        int jj = static_cast<int>(j);
+        for (std::size_t i_face = 0; i_face < nx + 1; ++i_face) {
+            int ifc = static_cast<int>(i_face);
+            int iL  = wrap_i(ifc - 1);
+            int iR  = wrap_i(ifc);
+
+            double dpdx = (p_cc(jj, iR) - p_cc(jj, iL)) * inv_hx;
+            u_fx(j, i_face) -= dt * inv_rho * dpdx;
+        }
+    }
+
+    // v на FaceY: v(i+1/2,j) -= dt/rho * dp/dy|face
+    for (std::size_t j_face = 0; j_face < ny + 1; ++j_face) {
+        int jf = static_cast<int>(j_face);
+        for (std::size_t i = 0; i < nx; ++i) {
+            int ii = static_cast<int>(i);
+            int jB = wrap_j(jf - 1);
+            int jT = wrap_j(jf);
+
+            double dpdy = (p_cc(jT, ii) - p_cc(jB, ii)) * inv_hy;
+            v_fy(j_face, i) -= dt * inv_rho * dpdy;
+        }
+    }
+
+    // На выходе 2-й фазы:
+    //  - u_np1_, v_np1_ — центровые скорости на новом слое,
+    //  - u_fx_, v_fx_, u_fy_, v_fy_ — потоковые скорости на новом слое (после давления),
+    //  - p_cons_        — давление 2-й фазы.
+}
+
+// =======================
+//   ТРЕТЬЯ ФАЗА CABARET
+// =======================
+
+void Cabaret::computeIIIPhase()
+{
+    const std::size_t nx = nx_cells_;
+    const std::size_t ny = ny_cells_;
+
+    // Скорости на новом временном слое (после 2-й фазы)
+    auto &u_cc = u_np1_.data();
+    auto &v_cc = v_np1_.data();
+
+    auto &rhs  = rhs_.data();
+
+    const double dt      = tau_;
+    const double inv_2hx = 1.0 / (2.0 * hx_);
+    const double inv_2hy = 1.0 / (2.0 * hy_);
+
+    // =========================
+    // 1. RHS для давления из div u^{n+1} (центровые скорости)
+    //    алгоритмически как в фазе I, но используем u_np1_, v_np1_
+    // =========================
+
+    for (std::size_t j = 0; j < ny; ++j) {
+        for (std::size_t i = 0; i < nx; ++i) {
+
+            bool is_left   = (i == 0);
+            bool is_right  = (i == nx - 1);
+            bool is_bottom = (j == 0);
+            bool is_top    = (j == ny - 1);
+
+            if (is_left || is_right || is_bottom || is_top) {
+                rhs(j, i) = 0.0;
+                continue;
+            }
+
+            std::size_t iL = i - 1;
+            std::size_t iR = i + 1;
+            std::size_t jB = j - 1;
+            std::size_t jT = j + 1;
+
+            double du_dx = (u_cc(j, iR) - u_cc(j, iL)) * inv_2hx;
+            double dv_dy = (v_cc(jT, i) - v_cc(jB, i)) * inv_2hy;
+
+            rhs(j, i) = -rho0_ * (du_dx + dv_dy) / std::max(dt, 1e-12);
+        }
+    }
+
+    // работаем с u^{n+1}, v^{n+1} в центрах.
+    pressure_phase_on_centers(u_np1_, v_np1_);
+
+    // На выходе 3-й фазы:
+    //  u_np1_, v_np1_ — окончательно скорректированные скорости на слое n+1,
+    //  p_cons_        — давление фазы III,
+    //  p_fx_, p_fy_   — соответствующее потоковое давление.
+}
+
+// =======================
+//   ВРЕМЕННОЙ ШАГ
+// =======================
+
+void Cabaret::computeTau()
+{
+    auto &u_n = u_n_.data();
+    auto &v_n = v_n_.data();
+
+    double umax = 0.0;
+    double vmax = 0.0;
+
+    for (std::size_t j = 0; j < ny_cells_; ++j) {
+        for (std::size_t i = 0; i < nx_cells_; ++i) {
+            umax = std::max(umax, std::abs(u_n(j,i)));
+            vmax = std::max(vmax, std::abs(v_n(j,i)));
+        }
+    }
+
+    double vmax_tot = std::max(umax, vmax);
+    if (vmax_tot < 1e-12) {
+        tau_ = 0.1 * std::min(hx_, hy_);
+    } else {
+        tau_ = CABARET_CFL * std::min(hx_, hy_) / vmax_tot;
+    }
+}
+
+// =======================
+//   ПЕРЕХОД НА СЛЕДУЮЩИЙ СЛОЙ
+// =======================
+
+void Cabaret::goToNextStep()
+{
+    const std::size_t nx = nx_cells_;
+    const std::size_t ny = ny_cells_;
+
+    // 1. Сдвигаем центровые скорости: u^{n+1} -> u^n, v^{n+1} -> v^n
+    auto &u_n   = u_n_.data();
+    auto &v_n   = v_n_.data();
+    auto &u_p1  = u_np1_.data();
+    auto &v_p1  = v_np1_.data();
+
+    for (std::size_t j = 0; j < ny; ++j) {
+        for (std::size_t i = 0; i < nx; ++i) {
+            u_n(j, i) = u_p1(j, i);
+            v_n(j, i) = v_p1(j, i);
+        }
+    }
+
+    // 2. Сдвигаем потоковые скорости:
+    //    текущие (слой n+1) становятся "prev" для следующего шага
+
+    auto &u_fx_prev = u_fx_prev_.data();
+    auto &v_fx_prev = v_fx_prev_.data();
+    auto &u_fy_prev = u_fy_prev_.data();
+    auto &v_fy_prev = v_fy_prev_.data();
+
+    auto &u_fx = u_fx_.data();
+    auto &v_fx = v_fx_.data();
+    auto &u_fy = u_fy_.data();
+    auto &v_fy = v_fy_.data();
+
+    // FaceX: ny × (nx+1)
+    for (std::size_t j = 0; j < ny; ++j) {
+        for (std::size_t i = 0; i < nx + 1; ++i) {
+            u_fx_prev(j, i) = u_fx(j, i);
+            v_fx_prev(j, i) = v_fx(j, i);
+        }
+    }
+
+    // FaceY: (ny+1) × nx
+    for (std::size_t j = 0; j < ny + 1; ++j) {
+        for (std::size_t i = 0; i < nx; ++i) {
+            u_fy_prev(j, i) = u_fy(j, i);
+            v_fy_prev(j, i) = v_fy(j, i);
+        }
+    }
+
+    // 4. Обновляем время и шаг по времени
+    double t_prev = grid_t_.empty() ? 0.0 : grid_t_.back();
+    grid_t_.push_back(t_prev + tau_);
+
+    computeTau();
+}
+
+// =======================
+//   ГРАНИЧНАЯ ФУНКЦИЯ ДЛЯ ДАВЛЕНИЯ
+// =======================
+
+double Cabaret::border_func_p(const std::pair<double, double>& /*pos*/)
+{
+    // Пока p = 0 на границе; можно усложнить при необходимости.
+    return 0.0;
+}
+
+// =======================
+//   Гаусс–Зейдель (если вдруг понадобится)
+// =======================
+
+void Cabaret::gauss_seidel_pressure(std::size_t max_iter, double tol)
+{
+    if (max_iter == 0) max_iter = 10000;
+    if (tol <= 0.0) tol = 1e-8;
+
+    auto &Adata = A_.data();
+    auto &p     = p_cons_.data();
+    auto &rhs   = rhs_.data();
+
+    for (std::size_t iter = 0; iter < max_iter; ++iter) {
+        double residual2 = 0.0;
+
+        for (std::size_t j = 0; j < ny_cells_; ++j) {
+            for (std::size_t i = 0; i < nx_cells_; ++i) {
+                const Stencil5& st = Adata(j,i);
+                double rhs_ij = rhs(j,i);
+
+                if (st.L == 0.0 && st.R == 0.0 &&
+                    st.B == 0.0 && st.T == 0.0 &&
+                    std::abs(st.C - 1.0) < 1e-14) {
+                    p(j,i) = rhs_ij;
+                    continue;
+                }
+
+                std::size_t iL = (i == 0)            ? 0            : i - 1;
+                std::size_t iR = (i == nx_cells_-1)  ? nx_cells_-1  : i + 1;
+                std::size_t jB = (j == 0)            ? 0            : j - 1;
+                std::size_t jT = (j == ny_cells_-1)  ? ny_cells_-1  : j + 1;
+
+                double sum_nb =
+                    st.L * p(j,  iL) +
+                    st.R * p(j,  iR) +
+                    st.B * p(jB, i) +
+                    st.T * p(jT, i);
+
+                double new_p = (rhs_ij - sum_nb) / st.C;
+                double diff  = new_p - p(j,i);
+
+                residual2 += diff * diff;
+                p(j,i) = new_p;
+            }
         }
 
-    // --- horizontal faces (y direction) ---
-    // для каждого столбца j: копируем R_y(i,j) -> L_y(i+1, j)
-    for (size_t i = 0; i < cnt_xy; ++i)
-    {
-        size_t i_to = i + 1;
-        if (i_to >= cnt_xy)
-        {
-            if (!periodic_y) break;             // за пределами, и периодичности нет -> останавливаемся
-            i_to = 0;                            // периодическая обёртка
-        }
-
-        for (size_t j = 0; j < cnt_xy; ++j)
-        {
-            auto val = layer[i][j].R_y();
-            layer[i_to][j].L_y() = val;
-        }
+        double residual = std::sqrt(residual2 / static_cast<double>(nx_cells_ * ny_cells_));
+        if (residual < tol) break;
     }
 }
