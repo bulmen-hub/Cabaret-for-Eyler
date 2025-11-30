@@ -404,18 +404,14 @@ void Cabaret::computeIPhase() {
 
 
 void Cabaret::computeIIPhase() {
-    for (size_t i = 0; i < cnt_xy; ++i)
-        for (size_t j = 0; j < cnt_xy; ++j) {
-            layer_u_next[i][j].L_x() = layer_u_current[i][j].C();
-            layer_u_next[i][j].R_x() = layer_u_current[i][j].C();
-            layer_u_next[i][j].L_y() = layer_u_current[i][j].C();
-            layer_u_next[i][j].R_y() = layer_u_current[i][j].C();
-
-            layer_v_next[i][j].L_x() = layer_v_current[i][j].C();
-            layer_v_next[i][j].R_x() = layer_v_current[i][j].C();
-            layer_v_next[i][j].L_y() = layer_v_current[i][j].C();
-            layer_v_next[i][j].R_y() = layer_v_current[i][j].C();
-        }
+    // for (size_t i = 0; i < cnt_xy; ++i) {
+    //     for (size_t j = 0; j < cnt_xy; ++j) {
+    //         layer_u_next[i][j].L_x() = layer_u_next[i][j].R_x() =
+    //         layer_u_next[i][j].L_y() = layer_u_next[i][j].R_y() = 0.0;
+    //         layer_v_next[i][j].L_x() = layer_v_next[i][j].R_x() =
+    //         layer_v_next[i][j].L_y() = layer_v_next[i][j].R_y() = 0.0;
+    //     }
+    // }
 
     /*
         Вычисление промежуточной потоковой скорости
@@ -614,22 +610,24 @@ void Cabaret::computeIIPhase() {
             if (i < n) process_y_face(i, j, true);
         }
     }
-    // for (size_t i = 0; i < cnt_xy; ++i) {
-    //     for (size_t j = 0; j + 1 < cnt_xy; ++j) {
-    //         double avg_ux = 0.5 * (layer_u_next[i][j].R_x() + layer_u_next[i][j+1].L_x());
-    //         double avg_vx = 0.5 * (layer_v_next[i][j].R_x() + layer_v_next[i][j+1].L_x());
-    //         layer_u_next[i][j].R_x() = layer_u_next[i][j+1].L_x() = avg_ux;
-    //         layer_v_next[i][j].R_x() = layer_v_next[i][j+1].L_x() = avg_vx;
-    //     }
-    // }
-    // for (size_t i = 0; i + 1 < cnt_xy; ++i) {
-    //     for (size_t j = 0; j < cnt_xy; ++j) {
-    //         double avg_uy = 0.5 * (layer_u_next[i][j].R_y() + layer_u_next[i+1][j].L_y());
-    //         double avg_vy = 0.5 * (layer_v_next[i][j].R_y() + layer_v_next[i+1][j].L_y());
-    //         layer_u_next[i][j].R_y() = layer_u_next[i+1][j].L_y() = avg_uy;
-    //         layer_v_next[i][j].R_y() = layer_v_next[i+1][j].L_y() = avg_vy;
-    //     }
-    // }
+    for (size_t i = 0; i < cnt_xy; ++i) {
+        for (size_t j = 0; j + 1 < cnt_xy; ++j) {
+            double avg_ux = 0.5 * (layer_u_next[i][j].R_x() + layer_u_next[i][j+1].L_x());
+            double avg_vx = 0.5 * (layer_v_next[i][j].R_x() + layer_v_next[i][j+1].L_x());
+            layer_u_next[i][j].R_x() = layer_u_next[i][j+1].L_x() = avg_ux;
+            layer_v_next[i][j].R_x() = layer_v_next[i][j+1].L_x() = avg_vx;
+        }
+    }
+    for (size_t i = 0; i + 1 < cnt_xy; ++i) {
+        for (size_t j = 0; j < cnt_xy; ++j) {
+            double avg_uy = 0.5 * (layer_u_next[i][j].R_y() + layer_u_next[i+1][j].L_y());
+            double avg_vy = 0.5 * (layer_v_next[i][j].R_y() + layer_v_next[i+1][j].L_y());
+            layer_u_next[i][j].R_y() = layer_u_next[i+1][j].L_y() = avg_uy;
+            layer_v_next[i][j].R_y() = layer_v_next[i+1][j].L_y() = avg_vy;
+        }
+    }
+    // reconcile_faces(layer_u_next, true, true);
+    // reconcile_faces(layer_v_next, true, true);
     if(!isGridSymmetric(layer_u_next, SymmetryMode::CONSERVATIVE, 1e-7)) {
         std::cout << "layer_u_next is not symmetric at the beginning computeIIPhase()" << std::endl;
     }
@@ -704,6 +702,8 @@ void Cabaret::computeIIPhase() {
             correct_direction(false); // Y-direction
         }
     }
+    // reconcile_faces(layer_u_next, true, true);
+    // reconcile_faces(layer_v_next, true, true);
     if(!isGridSymmetric(layer_u_next, SymmetryMode::CONSERVATIVE, 1e-7)) {
         std::cout << "layer_u_next is not symmetric after correction in computeIIPhase()" << std::endl;
     }
@@ -816,6 +816,8 @@ void Cabaret::computeIIPhase() {
             correct_velocity(layer_v_next, i_y, i_x);
         }
     }
+    // reconcile_faces(layer_u_next, true, true);
+    // reconcile_faces(layer_v_next, true, true);
     if(!isGridSymmetric(layer_u_next, SymmetryMode::CONSERVATIVE, 1e-7)) {
         std::cout << "layer_u_next is not symmetric at the end of computeIIPhase()" << std::endl;
     }
@@ -1037,8 +1039,6 @@ void Cabaret::computeIIIPhase () {
             ) / (h_xy * 2);
         }
     }
-    // reconcile_faces(layer_u_next, true, true);
-    // reconcile_faces(layer_v_next, true, true);
     if(!checkCells(layer_u_half))
         std::cout << "layer_u_half cells wrong in end of computeIIIPhase()" << std::endl;
     if(!checkCells(layer_v_half))
@@ -1172,13 +1172,17 @@ double Cabaret::norm(const std::vector<Side<double>>& a) {
 template<typename Layer>
 void Cabaret::reconcile_faces(Layer& layer, bool periodic_x /*= false*/, bool periodic_y /*= false*/)
 {
+    const size_t n = layer.size();
+    assert(n > 0);
+
     // --- vertical faces (x direction) ---
     // для каждой строки i: копируем R_x(i,j) -> L_x(i, j+1)
-    for (size_t i = 0; i < cnt_xy; ++i)
-        for (size_t j = 0; j < cnt_xy; ++j)
+    for (size_t i = 0; i < n; ++i)
+    {
+        for (size_t j = 0; j < n; ++j)
         {
             size_t j_to = j + 1;
-            if (j_to >= cnt_xy)
+            if (j_to >= n)
             {
                 if (!periodic_x) break;         // за пределами сетки, и периодичность отключена -> ничего не делаем
                 j_to = 0;                       // периодическая обёртка
@@ -1186,19 +1190,20 @@ void Cabaret::reconcile_faces(Layer& layer, bool periodic_x /*= false*/, bool pe
             auto val = layer[i][j].R_x();
             layer[i][j_to].L_x() = val;
         }
+    }
 
     // --- horizontal faces (y direction) ---
     // для каждого столбца j: копируем R_y(i,j) -> L_y(i+1, j)
-    for (size_t i = 0; i < cnt_xy; ++i)
+    for (size_t i = 0; i < n; ++i)
     {
         size_t i_to = i + 1;
-        if (i_to >= cnt_xy)
+        if (i_to >= n)
         {
             if (!periodic_y) break;             // за пределами, и периодичности нет -> останавливаемся
             i_to = 0;                            // периодическая обёртка
         }
 
-        for (size_t j = 0; j < cnt_xy; ++j)
+        for (size_t j = 0; j < n; ++j)
         {
             auto val = layer[i][j].R_y();
             layer[i_to][j].L_y() = val;
